@@ -1,36 +1,55 @@
-﻿using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
+﻿using Microsoft.AspNetCore.Mvc;
 using Telegram.Bot;
+using Telegram.Bot.Types;
 using WorkWiseAI.Data;
 using WorkWiseAI.Services;
 
-var builder = Host.CreateApplicationBuilder(args);
+var builder = WebApplication.CreateBuilder(args);
 
-// Загрузка конфигурации из appsettings.json или переменных окружения
+// Данные берем из конфига
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");
 var botToken = builder.Configuration["TelegramBotToken"];
+var webhookUrl = builder.Configuration["WebhookUrl"];
 
 if (string.IsNullOrEmpty(connectionString) || string.IsNullOrEmpty(botToken))
-{
-    throw new Exception("Критическая ошибка: Не найдены настройки подключения или токен бота!");
-}
+    throw new Exception("Критическая ошибка: Настройки не найдены!");
 
-// 1. Регистрируем базу данных
+// Регистрируем BotDb и BotClient
 builder.Services.AddSingleton<BotDb>(sp =>
-{
-    var logger = sp.GetRequiredService<ILogger<BotDb>>();
-    return new BotDb(connectionString, logger);
-});
+    new BotDb(connectionString, sp.GetRequiredService<ILogger<BotDb>>()));
 
-// 2. Регистрируем Telegram Bot Client
 builder.Services.AddSingleton<ITelegramBotClient>(new TelegramBotClient(botToken));
 
-// 3. Регистрируем фоновую службу бота
-builder.Services.AddHostedService<BotPollingService>();
+// Наш новый обработчик логики (вместо BotPollingService)
+builder.Services.AddSingleton<UpdateHandler>();
 
+// Фоновая служба рассылок остается
 builder.Services.AddHostedService<VacancyAlertService>();
 
-var host = builder.Build();
-host.Run();
+var app = builder.Build();
+
+// Эндпоинт для принятия Webhook от Telegram
+app.MapPost("/bot", async ([FromBody] Update update, [FromServices] UpdateHandler handler) =>
+{
+    await handler.HandleUpdateAsync(update);
+    return Results.Ok();
+});
+
+// Автоматическая установка Webhook при старте приложения
+app.Lifetime.ApplicationStarted.Register(async () =>
+{
+    try
+    {
+        using var scope = app.Services.CreateScope();
+        var botClient = scope.ServiceProvider.GetRequiredService<ITelegramBotClient>();
+        await botClient.SetWebhook(webhookUrl);
+        Console.WriteLine($"🚀 Webhook установлен на: {webhookUrl}");
+    }
+    catch (Exception ex)
+    {
+        // Теперь если Telegram не ответит, бот не упадет, а просто напишет ошибку в лог
+        Console.WriteLine($"⚠️ Не удалось установить Webhook: {ex.Message}");
+    }
+});
+
+app.Run();

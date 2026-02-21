@@ -1,0 +1,56 @@
+{
+  "server_info": {
+    "ip": "95.217.68.52",
+    "provider": "Hetzner (Finland)",
+    "user": "root",
+    "project_root": "/opt/workwise"
+  },
+  "infrastructure": {
+    "engine": "Docker",
+    "orchestration": "Docker Compose",
+    "timezone": "Asia/Jerusalem (IST)"
+  },
+  "services": {
+    "database": {
+      "container_name": "workwise_db",
+      "image": "postgres:16",
+      "port_external": 5432,
+      "port_internal": 5432,
+      "db_name": "workwise_db",
+      "user": "postgres",
+      "password": "Argaman7511@",
+      "volume_data": "/opt/workwise/pgdata"
+    },
+    "parser": {
+      "container_name": "workwise_parser",
+      "source_dir": "/opt/workwise/parser-code",
+      "runtime": ".NET 9.0",
+      "logs_host": "/opt/workwise/logs",
+      "critical_files": ["promt.txt", "FBparser.csproj", "Program.cs"]
+    },
+    "telegram_bot": {
+      "container_name": "workwise_ai_bot",
+      "source_dir": "/opt/workwise/bot-code",
+      "runtime": ".NET 9.0",
+      "logs_host": "/opt/workwise/bot-logs",
+      "config_file": "appsettings.json"
+    }
+  },
+  "connectivity": {
+    "internal_host": "postgres",
+    "connection_string": "Host=postgres;Port=5432;Database=workwise_db;Username=postgres;Password=Argaman7511@;"
+  },
+  "paths": {
+    "docker_compose": "/opt/workwise/docker-compose.yml",
+    "parser_logs": "/opt/workwise/logs/critical_errors.log",
+    "bot_logs": "/opt/workwise/bot-logs/bot_errors.log"
+  },
+  "main_commands": {
+    "rebuild_all": "docker compose up -d --build",
+    "rebuild_bot": "docker compose up -d --build bot",
+    "rebuild_parser": "docker compose up -d --build parser",
+    "check_status": "docker ps",
+    "view_parser_logs": "docker logs -f workwise_parser",
+    "view_bot_logs": "docker logs -f workwise_ai_bot"
+  }
+}
