@@ -1,6 +1,6 @@
 ﻿using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Hosting;
-using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Configuration;
 using Telegram.Bot;
 using Telegram.Bot.Exceptions;
 using Telegram.Bot.Polling;
@@ -17,12 +17,15 @@ public class BotPollingService : BackgroundService
     private readonly ITelegramBotClient _botClient;
     private readonly BotDb _db;
     private readonly ILogger<BotPollingService> _logger;
+    private readonly Dictionary<long, string> _userStates = new();
+    private readonly IConfiguration _config;
 
-    public BotPollingService(ITelegramBotClient botClient, BotDb db, ILogger<BotPollingService> logger)
+    public BotPollingService(ITelegramBotClient botClient, BotDb db, ILogger<BotPollingService> logger, IConfiguration config)
     {
         _botClient = botClient;
         _db = db;
         _logger = logger;
+        _config = config;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -58,6 +61,7 @@ public class BotPollingService : BackgroundService
         }
     }
 
+
     private async Task HandleUpdateAsync(ITelegramBotClient botClient, Update update, CancellationToken cancellationToken)
     {
         try
@@ -67,6 +71,33 @@ public class BotPollingService : BackgroundService
                 var message = update.Message;
                 var chatId = message.Chat.Id;
                 var text = message.Text;
+
+
+                long adminChatId = _config.GetValue<long>("AdminChatId");
+
+                // --- 1. ПРОВЕРКА: Не отвечает ли Админ юзеру? ---
+                if (chatId == adminChatId && message.ReplyToMessage?.Text != null)
+                {
+                    var repliedText = message.ReplyToMessage.Text;
+                    // Ищем строку с ID юзера, которую бот сам прикрепил при пересылке
+                    if (repliedText.Contains("ID: "))
+                    {
+                        var idLine = repliedText.Split('\n').FirstOrDefault(l => l.StartsWith("ID: "));
+                        if (idLine != null && long.TryParse(idLine.Replace("ID: ", "").Trim(), out long targetUserId))
+                        {
+                            await botClient.SendMessage(
+                                chatId: targetUserId,
+                                text: $"👨‍💻 <b>Ответ от поддержки:</b>\n\n{text}",
+                                parseMode: ParseMode.Html,
+                                cancellationToken: cancellationToken);
+
+                            await botClient.SendMessage(chatId, "✅ Ответ успешно отправлен пользователю.", cancellationToken: cancellationToken);
+                            return; // Завершаем обработку, это было служебное сообщение
+                        }
+                    }
+                }
+
+
 
                 // 1. Извлекаем реферальный код ДО обращения к БД
                 string? inviterCode = null;
@@ -104,6 +135,51 @@ public class BotPollingService : BackgroundService
 
                 string userDisplay = string.IsNullOrEmpty(user.Username) ? user.FirstName : $"@{user.Username}";
                 _logger.LogInformation($"[Текст от {userDisplay}]: {text}");
+
+                // --- НОВЫЙ БЛОК: ПРОВЕРКА ЖДЕМ ЛИ МЫ ТЕКСТ ОТ ЮЗЕРА ДЛЯ АДМИНА? ---
+                if (_userStates.TryGetValue(chatId, out var state) && state == "waiting_for_admin")
+                {
+                    // Если юзер передумал и нажал другую кнопку главного меню или отмену
+                    if (text == "❌ Отменить" || text.StartsWith("/start") || text == "🔍 Найти работу" || text == "⚙️ Настройки фильтра")
+                    {
+                        _userStates.Remove(chatId);
+                        // Идем дальше, чтобы обработать эти команды в основном switch
+                    }
+                    else
+                    {
+                        _userStates.Remove(chatId); // Очищаем состояние
+
+                        if (adminChatId != 0)
+                        {
+                            // Пересылаем текст тебе, прикрепив ID для обратной связи
+                            await botClient.SendMessage(
+                                chatId: adminChatId,
+                                text: $"✉️ <b>Новое обращение:</b>\nОт: {userDisplay}\nID: {chatId}\n\n{text}",
+                                parseMode: ParseMode.Html,
+                                cancellationToken: cancellationToken);
+
+                            // Возвращаем главное меню юзеру
+                            var replyMenu = new ReplyKeyboardMarkup(new[]
+                            {
+                                new KeyboardButton[] { "🔍 Найти работу",  "⚙️ Настройки фильтра" },
+                                new KeyboardButton[] { "🎁 Пригласить друга", "📩 Написать админу" }
+                            })
+                            { ResizeKeyboard = true };
+
+                            await botClient.SendMessage(chatId,
+                                "✅ <b>Ваше сообщение отправлено!</b>\nАдминистратор ответит вам здесь, прямо в боте.",
+                                parseMode: ParseMode.Html,
+                                replyMarkup: replyMenu,
+                                cancellationToken: cancellationToken);
+                        }
+                        else
+                        {
+                            await botClient.SendMessage(chatId, "⚠️ Внутренняя ошибка: ID администратора не настроен.", cancellationToken: cancellationToken);
+                        }
+                        return; // Прерываем дальнейшую обработку, так как текст улетел админу
+                    }
+                }
+
 
                 if (text.StartsWith("/start"))
                 {
@@ -150,10 +226,29 @@ public class BotPollingService : BackgroundService
                             parseMode: ParseMode.Html, cancellationToken: cancellationToken);
                         break;
 
+                    // --- ИЗМЕНЕННЫЙ БЛОК: Кнопка Написать админу ---
                     case "📩 Написать админу":
+                        _userStates[chatId] = "waiting_for_admin"; // Запоминаем, что ждем текст от этого юзера
+
+                        var cancelMenu = new ReplyKeyboardMarkup(new[] { new KeyboardButton("❌ Отменить") }) { ResizeKeyboard = true };
+
                         await botClient.SendMessage(chatId,
-                            "📩 <b>Связь с администрацией</b>\n\nПо всем вопросам пишите: @Твой_Ник_Админа",
-                            parseMode: ParseMode.Html, cancellationToken: cancellationToken);
+                            "✍️ <b>Напишите ваше сообщение в ответ:</b>\n\nОно будет передано администратору, и ответ придет прямо сюда.",
+                            parseMode: ParseMode.Html,
+                            replyMarkup: cancelMenu,
+                            cancellationToken: cancellationToken);
+                        break;
+
+                    // --- НОВЫЙ БЛОК: Кнопка Отмены ---
+                    case "❌ Отменить":
+                        var mainMenu = new ReplyKeyboardMarkup(new[]
+                        {
+                            new KeyboardButton[] { "🔍 Найти работу",  "⚙️ Настройки фильтра" },
+                            new KeyboardButton[] { "🎁 Пригласить друга", "📩 Написать админу" }
+                        })
+                        { ResizeKeyboard = true };
+
+                        await botClient.SendMessage(chatId, "Действие отменено. Вы вернулись в главное меню.", replyMarkup: mainMenu, cancellationToken: cancellationToken);
                         break;
                 }
             }
@@ -315,39 +410,35 @@ public class BotPollingService : BackgroundService
                             cancellationToken: cancellationToken);
                         break;
 
-                       
-
-              
-
                     case "toggle_alerts":
-                    var (alertUser, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
-                    
-                    // ПРОВЕРКА НА PREMIUM
-                    if (!alertUser.HasPremiumAlerts)
-                    {
-                        // Выводим всплывающее окно (alert)
-                        await botClient.AnswerCallbackQuery(
-                            callbackQuery.Id, 
-                            "⭐️ Эта функция доступна только с Premium!\n\nНажмите «🎁 Пригласить друга» в главном меню, чтобы получить доступ.", 
-                            showAlert: true, 
+                        var (alertUser, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
+
+                        // ПРОВЕРКА НА PREMIUM
+                        if (!alertUser.HasPremiumAlerts)
+                        {
+                            // Выводим всплывающее окно (alert)
+                            await botClient.AnswerCallbackQuery(
+                                callbackQuery.Id,
+                                "⭐️ Эта функция доступна только с Premium!\n\nНажмите «🎁 Пригласить друга» в главном меню, чтобы получить доступ.",
+                                showAlert: true,
+                                cancellationToken: cancellationToken);
+                            return; // Прерываем выполнение
+                        }
+
+                        // Если Premium есть — меняем статус на противоположный
+                        bool newState = !alertUser.IsAlertsEnabled;
+                        await _db.ToggleAlertsAsync(chatId, newState);
+                        alertUser.IsAlertsEnabled = newState; // обновляем локально для меню
+
+                        // Обновляем кнопку в меню
+                        await botClient.EditMessageReplyMarkup(chatId, callbackQuery.Message.MessageId,
+                            replyMarkup: MenuBuilder.BuildSettingsHub(alertUser), cancellationToken: cancellationToken);
+
+                        // Уведомляем юзера
+                        await botClient.AnswerCallbackQuery(callbackQuery.Id,
+                            newState ? "✅ Рассылка свежих вакансий ВКЛЮЧЕНА" : "🔕 Рассылка ВЫКЛЮЧЕНА",
                             cancellationToken: cancellationToken);
-                        return; // Прерываем выполнение
-                    }
-
-                    // Если Premium есть — меняем статус на противоположный
-                    bool newState = !alertUser.IsAlertsEnabled;
-                    await _db.ToggleAlertsAsync(chatId, newState);
-                    alertUser.IsAlertsEnabled = newState; // обновляем локально для меню
-
-                    // Обновляем кнопку в меню
-                    await botClient.EditMessageReplyMarkup(chatId, callbackQuery.Message.MessageId,
-                        replyMarkup: MenuBuilder.BuildSettingsHub(alertUser), cancellationToken: cancellationToken);
-
-                    // Уведомляем юзера
-                    await botClient.AnswerCallbackQuery(callbackQuery.Id, 
-                        newState ? "✅ Рассылка свежих вакансий ВКЛЮЧЕНА" : "🔕 Рассылка ВЫКЛЮЧЕНА", 
-                        cancellationToken: cancellationToken);
-                    break;
+                        break;
                 }
 
                 await botClient.AnswerCallbackQuery(callbackQuery.Id, cancellationToken: cancellationToken);
@@ -358,6 +449,7 @@ public class BotPollingService : BackgroundService
             _logger.LogError(ex, "Ошибка при обработке Update");
         }
     }
+
 
     private Task HandlePollingErrorAsync(ITelegramBotClient botClient, Exception exception, CancellationToken cancellationToken)
     {
@@ -424,7 +516,9 @@ public class BotPollingService : BackgroundService
                                   $"💰 ЗП: {salaryText}\n" +
                                   $"📍 Город: {v.CityName ?? "Не указан"}\n" +
                                   $"🕒 График: {v.Schedule ?? "-"}\n" +
+                                   $"🕒 График: {v.Schedule ?? "-"}\n" +
                                   $"📅 Дата: {v.CreatedAt:dd.MM.yyyy}\n" +
+                              //      $"Иврит: {v.HebrewLevel}\n" +
                                   $"📞 {displayPhone}\n\n" +
                                   $"{v.CleanText?.Replace("<", "&lt;").Replace(">", "&gt;")}";
 
