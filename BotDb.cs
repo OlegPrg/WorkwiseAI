@@ -26,8 +26,8 @@ public class BotDb
 
 
 
-    public async Task<TelegramUser> GetOrCreateUserAsync(
-    long chatId, string firstName, string? lastName, string? username, string? inviterRefCode)
+    public async Task<(TelegramUser User, long? InviterChatIdToNotify)> GetOrCreateUserAsync(
+      long chatId, string firstName, string? lastName, string? username, string? inviterRefCode)
     {
         try
         {
@@ -44,67 +44,85 @@ public class BotDb
             if (existingUser != null)
             {
                 var updateSql = @"
-                UPDATE ""TelegramUsers"" 
-                SET ""FirstName"" = @FirstName, 
-                    ""LastName"" = @LastName, 
-                    ""Username"" = @Username, 
-                    ""LastActiveAt"" = CURRENT_TIMESTAMP 
-                WHERE ""ChatId"" = @ChatId";
+            UPDATE ""TelegramUsers"" 
+            SET ""FirstName"" = @FirstName, 
+                ""LastName"" = @LastName, 
+                ""Username"" = @Username, 
+                ""LastActiveAt"" = CURRENT_TIMESTAMP 
+            WHERE ""ChatId"" = @ChatId";
 
                 await conn.ExecuteAsync(updateSql, new { FirstName = firstName, LastName = lastName, Username = username, ChatId = chatId });
                 _logger.LogInformation($"🔄 Обновлен профиль пользователя: {userDisplay}");
-                return existingUser;
+
+                // Юзер уже существует, уведомлять никого не надо
+                return (existingUser, null);
             }
 
-            // 2. ЮЗЕР НОВЫЙ. Обрабатываем рефералку
+            // 2. ЮЗЕР НОВЫЙ. Проверяем реф-код
+            long? inviterChatIdToNotify = null;
+
             if (!string.IsNullOrEmpty(inviterRefCode))
             {
-                // Проверяем, существует ли такой реферер
-                var inviterExists = await conn.ExecuteScalarAsync<bool>(
-                    "SELECT EXISTS(SELECT 1 FROM \"TelegramUsers\" WHERE \"RefCode\" = @RefCode)",
+                long? inviterChatId = await conn.QuerySingleOrDefaultAsync<long?>(
+                    "SELECT \"ChatId\" FROM \"TelegramUsers\" WHERE \"RefCode\" = @RefCode",
                     new { RefCode = inviterRefCode });
 
-                if (inviterExists)
+                if (inviterChatId.HasValue)
                 {
-                    // Даем премиум тому, кто пригласил
+                    // Начисляем Premium владельцу кода
                     await conn.ExecuteAsync(@"
-                    UPDATE ""TelegramUsers"" 
-                    SET ""HasPremiumAlerts"" = true 
-                    WHERE ""RefCode"" = @RefCode",
-                        new { RefCode = inviterRefCode });
+                UPDATE ""TelegramUsers"" 
+                SET ""HasPremiumAlerts"" = true 
+                WHERE ""ChatId"" = @InviterChatId",
+                        new { InviterChatId = inviterChatId.Value });
 
-                    _logger.LogInformation($"🎁 Владелец кода {inviterRefCode} получил Premium за приглашение {userDisplay}!");
+                    _logger.LogInformation($"🎁 Владелец кода {inviterRefCode} (ChatId: {inviterChatId}) получил Premium за приглашение {userDisplay}!");
+
+                    // Запоминаем, кого нужно уведомить
+                    inviterChatIdToNotify = inviterChatId.Value;
                 }
                 else
                 {
                     _logger.LogWarning($"⚠️ Юзер {userDisplay} пришел по несуществующему коду: {inviterRefCode}");
-                    inviterRefCode = null; // Если кода нет в базе, не сохраняем мусор
+                    inviterRefCode = null;
                 }
             }
 
             // 3. Создаем нового юзера
+            string newRefCode = GenerateRefCode();
+
+            var insertSql = @"
+        INSERT INTO ""TelegramUsers"" 
+        (""ChatId"", ""FirstName"", ""LastName"", ""Username"", ""RefCode"", ""InvitedByRefCode"", ""HasPremiumAlerts"", ""SearchDepthDays"")
+        VALUES 
+        (@ChatId, @FirstName, @LastName, @Username, @RefCode, @InvitedByRefCode, @HasPremiumAlerts, 7)";
+
+            await conn.ExecuteAsync(insertSql, new
+            {
+                ChatId = chatId,
+                FirstName = firstName,
+                LastName = lastName,
+                Username = username,
+                RefCode = newRefCode,
+                InvitedByRefCode = inviterRefCode,
+                HasPremiumAlerts = false
+            });
+
+            _logger.LogInformation($"✅ Зарегистрирован новый юзер: {userDisplay}");
+
             var newUser = new TelegramUser
             {
                 ChatId = chatId,
                 FirstName = firstName,
                 LastName = lastName,
                 Username = username,
-                RefCode = GenerateRefCode(),
-                InvitedByRefCode = inviterRefCode, // Сохраняем STRING код
-                HasPremiumAlerts = false
+                RefCode = newRefCode,
+                InvitedByRefCode = inviterRefCode,
+                HasPremiumAlerts = false,
+                SearchDepthDays = 7
             };
 
-            // В SQL вставки добавьте "SearchDepthDays"
-            var insertSql = @"
-    INSERT INTO ""TelegramUsers"" 
-    (""ChatId"", ""FirstName"", ""LastName"", ""Username"", ""RefCode"", ""InvitedByRefCode"", ""HasPremiumAlerts"", ""SearchDepthDays"")
-    VALUES 
-    (@ChatId, @FirstName, @LastName, @Username, @RefCode, @InvitedByRefCode, @HasPremiumAlerts, 7)";
-
-            await conn.ExecuteAsync(insertSql, newUser);
-
-            _logger.LogInformation($"✅ Зарегистрирован новый юзер: {userDisplay}");
-            return newUser;
+            return (newUser, inviterChatIdToNotify);
         }
         catch (PostgresException pgEx)
         {
@@ -122,7 +140,7 @@ public class BotDb
     public async Task<List<DictCity>> GetAllCitiesAsync()
     {
         using var conn = new NpgsqlConnection(_connectionString);
-        return (await conn.QueryAsync<DictCity>("SELECT * FROM \"DictCities\" ORDER BY \"Id\" LIMIT 15")).ToList();
+        return (await conn.QueryAsync<DictCity>("SELECT * FROM \"DictCities\" ORDER BY \"NameRu\" LIMIT 50")).ToList();
     }
 
     public async Task<List<int>> GetUserCityIdsAsync(long chatId)

@@ -12,9 +12,10 @@ namespace WorkWiseAI.Models
         public string Language { get; set; } = "ru";
         public bool HasPremiumAlerts { get; set; }
         public string RefCode { get; set; } = null!;
-        public string InvitedByRefCode { get; set; }
+        public string? InvitedByRefCode { get; set; }
         public DateTime CreatedAt { get; set; }
         public DateTime LastActiveAt { get; set; }
+        public bool IsAlertsEnabled { get; set; }
 
         public List<int> SelectedCityIds { get; set; } = new();
         public List<int> SelectedCategoryIds { get; set; } = new();

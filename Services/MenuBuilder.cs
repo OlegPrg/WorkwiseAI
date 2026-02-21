@@ -14,7 +14,7 @@ public static class MenuBuilder
         new[]
         {
             InlineKeyboardButton.WithCallbackData("📍 Города", "settings_cities"),
-            InlineKeyboardButton.WithCallbackData("🛠 Сферы", "settings_categories")
+            InlineKeyboardButton.WithCallbackData("💼 Профессии", "settings_categories")
         },
         
         // 2 ряд: Настройка глубины поиска
@@ -112,7 +112,7 @@ public static class MenuBuilder
             keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData(text, $"prof_{prof.Id}_{categoryId}") });
         }
         // Кнопка возврата на уровень выше (к списку папок)
-        keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("🔙 Назад к сферам", "settings_categories") });
+        keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("🔙 Назад к разделам", "settings_categories") });
         return new InlineKeyboardMarkup(keyboard);
     }
 }

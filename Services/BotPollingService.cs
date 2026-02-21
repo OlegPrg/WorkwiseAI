@@ -68,52 +68,62 @@ public class BotPollingService : BackgroundService
                 var chatId = message.Chat.Id;
                 var text = message.Text;
 
-                // 1. Получаем/создаем пользователя (и обновляем его профиль)
-                var user = await _db.GetOrCreateUserAsync(
+                // 1. Извлекаем реферальный код ДО обращения к БД
+                string? inviterCode = null;
+                if (text.StartsWith("/start ") && text.Length > 7)
+                {
+                    inviterCode = text.Substring(7).Trim();
+                }
+
+                // 2. Получаем юзера И проверяем, нужно ли кого-то уведомить
+                var (user, inviterToNotify) = await _db.GetOrCreateUserAsync(
                     chatId,
                     message.From?.FirstName ?? "Unknown",
                     message.From?.LastName,
                     message.From?.Username,
-                    text
+                    inviterCode
                 );
+
+                // 3. Если есть кого уведомить — отправляем сообщение рефоводу
+                if (inviterToNotify.HasValue)
+                {
+                    try
+                    {
+                        await botClient.SendMessage(
+                            chatId: inviterToNotify.Value,
+                            text: "🎉 <b>Поздравляем!</b>\n\nВаш друг только что присоединился к боту по вашей ссылке.\nВам автоматически начислен <b>Premium-доступ</b> к свежим вакансиям! 🎁",
+                            parseMode: ParseMode.Html,
+                            cancellationToken: cancellationToken
+                        );
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, $"Не удалось отправить уведомление о Premium пользователю {inviterToNotify.Value}. Возможно, он заблокировал бота.");
+                    }
+                }
 
                 string userDisplay = string.IsNullOrEmpty(user.Username) ? user.FirstName : $"@{user.Username}";
                 _logger.LogInformation($"[Текст от {userDisplay}]: {text}");
 
-                // text — это сообщение от пользователя
                 if (text.StartsWith("/start"))
                 {
-                    // 1. Извлекаем данные из сообщения, чтобы не было "красных линий"
-                    var from = update.Message.From;
-              
-                    var firstName = from?.FirstName ?? "Unknown";
-                    var lastName = from?.LastName;
-                    var username = from?.Username;
-
-                    // 2. Достаем реф-код из ссылки (если есть)
-                    string? inviterCode = text.Length > 7 ? text.Substring(7).Trim() : null;
-
-                  
-
-                    // 4. Настраиваем нижнее меню (Reply-кнопки)
                     var replyMenu = new ReplyKeyboardMarkup(new[]
                     {
-        new KeyboardButton[] { "🔍 Найти работу",  "⚙️ Настройки фильтра" },
-        new KeyboardButton[] { "🎁 Пригласить друга", "📩 Написать админу" } // Рядом, как ты и просил
-    })
+                    new KeyboardButton[] { "🔍 Найти работу",  "⚙️ Настройки фильтра" },
+                    new KeyboardButton[] { "🎁 Пригласить друга", "📩 Написать админу" }
+                })
                     {
                         ResizeKeyboard = true
                     };
 
                     await botClient.SendMessage(
                         chatId: chatId,
-                        text: $"Привет, {user.FirstName}! 👋\n\nЯ — <b>WorkWiseAI</b>. Помогу найти работу в Израиле.\n\n" +
-                              $"Твой код приглашения: <code>{user.RefCode}</code>",
+                        text: $"Привет, {user.FirstName}! 👋\n\nЯ — <b>WorkWiseAI</b>. Помогу найти работу в Израиле.",
                         parseMode: ParseMode.Html,
                         replyMarkup: replyMenu,
                         cancellationToken: cancellationToken);
 
-                    return; // Выходим из метода после обработки /start
+                    return;
                 }
 
                 switch (text)
@@ -131,10 +141,11 @@ public class BotPollingService : BackgroundService
                         break;
 
                     case "🎁 Пригласить друга":
-                        var u = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
-                        string link = $"https://t.me/{(await botClient.GetMe(cancellationToken)).Username}?start={u.RefCode}";
+                        var botMe = await botClient.GetMe(cancellationToken);
+                        string link = $"https://t.me/{botMe.Username}?start={user.RefCode}";
+
                         await botClient.SendMessage(chatId,
-                            $"🎁 <b>Пригласи друга!</b>\n\nТвоя ссылка для приглашения:\n<code>{link}</code>",
+                            $"🎁 <b>Пригласи друга и получи Premium!</b>\n\nДелись ссылкой с друзьями. Когда они запустят бота, ты автоматически получишь премиум-доступ к самым свежим вакансиям.\n\nТвоя персональная ссылка:\n<code>{link}</code>",
                             parseMode: ParseMode.Html, cancellationToken: cancellationToken);
                         break;
 
@@ -144,8 +155,6 @@ public class BotPollingService : BackgroundService
                             parseMode: ParseMode.Html, cancellationToken: cancellationToken);
                         break;
                 }
-
-
             }
             else if (update.Type == UpdateType.CallbackQuery)
             {
@@ -157,12 +166,8 @@ public class BotPollingService : BackgroundService
 
                 _logger.LogInformation($"[Callback от {chatId}]: {data}");
 
-                // ИСПОЛЬЗУЕМ ПАТТЕРН-МАТЧИНГ ВМЕСТО ПОРТЯНКИ IF-ELSE
-                // Это ставится вместо старых if/else внутри блока UpdateType.CallbackQuery (строка 130)
-
                 switch (data)
                 {
-                    // --- НАВИГАЦИЯ ПО ХАБУ ---
                     case "settings_hub":
                         await botClient.EditMessageText(chatId, callbackQuery.Message.MessageId,
                             "⚙️ **Настройки радара вакансий:**\nВыберите, что хотите настроить:",
@@ -177,17 +182,15 @@ public class BotPollingService : BackgroundService
                             parseMode: ParseMode.Markdown, replyMarkup: MenuBuilder.BuildCitiesMenu(allCities, userCityIds), cancellationToken: cancellationToken);
                         break;
 
-                    // --- 1. ОТКРЫТИЕ СПИСКА ПАПОК (КАТЕГОРИЙ) ---
                     case "settings_categories":
                         var allCats = await _db.GetAllCategoriesAsync();
                         await botClient.EditMessageText(chatId, callbackQuery.Message.MessageId,
-                            "📂 **Выберите сферу работы**, чтобы посмотреть профессии:",
+                            "📂 Выберите раздел, чтобы уточнить вашу специальность:",
                             parseMode: ParseMode.Markdown,
                             replyMarkup: MenuBuilder.BuildCategoriesMenuForProfessions(allCats),
                             cancellationToken: cancellationToken);
                         break;
 
-                    // --- 2. ОТКРЫТИЕ КОНКРЕТНОЙ ПАПКИ (ПРОФЕССИИ) ---
                     case string s when s.StartsWith("opencat_"):
                         int catId = int.Parse(s.Replace("opencat_", ""));
                         var profs = await _db.GetProfessionsByCategoryAsync(catId);
@@ -200,17 +203,13 @@ public class BotPollingService : BackgroundService
                             cancellationToken: cancellationToken);
                         break;
 
-                    // --- 3. ПЕРЕКЛЮЧЕНИЕ ГАЛОЧКИ НА ПРОФЕССИИ ---
                     case string s when s.StartsWith("prof_"):
-                        // data приходит в формате "prof_15_4" (где 15 - профессия, 4 - категория)
                         var parts = s.Replace("prof_", "").Split('_');
                         int profId = int.Parse(parts[0]);
                         int currentCatId = int.Parse(parts[1]);
 
-                        // Переключаем в БД
                         await _db.ToggleUserProfessionAsync(chatId, profId);
 
-                        // Получаем обновленные данные и перерисовываем ЭТУ ЖЕ клавиатуру
                         var updatedProfs = await _db.GetProfessionsByCategoryAsync(currentCatId);
                         var updatedUserProfs = await _db.GetUserProfessionIdsAsync(chatId);
 
@@ -219,13 +218,9 @@ public class BotPollingService : BackgroundService
                             cancellationToken: cancellationToken);
                         break;
 
-
-
-
-                    case "settings_depth": // Открываем меню выбора дней
-                                           // Вытаскиваем текущую настройку, чтобы поставить галочку. 
-                                           // Если метода GetUserSearchDepthAsync нет, можно временно передавать 7
-                        var currentUser = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
+                    case "settings_depth":
+                        // ОБРАТИ ВНИМАНИЕ: тут мы используем кортеж и игнорируем второе значение через `_`
+                        var (currentUser, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
                         await botClient.EditMessageText(chatId, callbackQuery.Message.MessageId,
                             "📅 **За какой период искать вакансии?**",
                             parseMode: ParseMode.Markdown, replyMarkup: MenuBuilder.BuildSearchDepthMenu(currentUser.SearchDepthDays), cancellationToken: cancellationToken);
@@ -236,7 +231,6 @@ public class BotPollingService : BackgroundService
                         await botClient.SendMessage(chatId, "✅ Настройки сохранены!", cancellationToken: cancellationToken);
                         break;
 
-                    // --- ПЕРЕКЛЮЧЕНИЕ ГОРОДА ---
                     case string s when s.StartsWith("city_"):
                         int cityId = int.Parse(s.Replace("city_", ""));
                         await _db.ToggleUserCityAsync(chatId, cityId);
@@ -246,26 +240,20 @@ public class BotPollingService : BackgroundService
                             replyMarkup: MenuBuilder.BuildCitiesMenu(updatedCities, updatedUserCities), cancellationToken: cancellationToken);
                         break;
 
-                
-
-                    // --- ПЕРЕКЛЮЧЕНИЕ ДНЕЙ ---
                     case string s when s.StartsWith("set_depth_"):
                         int days = int.Parse(s.Replace("set_depth_", ""));
                         await _db.UpdateSearchDepthAsync(chatId, days);
                         await botClient.EditMessageReplyMarkup(chatId, callbackQuery.Message.MessageId,
                             replyMarkup: MenuBuilder.BuildSearchDepthMenu(days), cancellationToken: cancellationToken);
 
-                        // Отвечаем всплывающим уведомлением (AnswerCallbackQuery завершает загрузку кнопки)
                         await botClient.AnswerCallbackQuery(callbackQuery.Id, $"✅ Срок изменен на {days} дн.", cancellationToken: cancellationToken);
-                        return; // Выходим, чтобы не вызвать AnswerCallbackQuery еще раз в конце метода
+                        return;
 
-                    // --- ПАГИНАЦИЯ (Показать еще) ---
                     case string s when s.StartsWith("more_jobs_"):
                         int nextOffset = int.Parse(s.Replace("more_jobs_", ""));
                         await SendJobsBatch(chatId, nextOffset, cancellationToken);
                         break;
 
-                    // --- НАЖАТИЕ "ПОЗВОНИТЬ" ---
                     case string s when s.StartsWith("call_"):
                         var callParts = s.Replace("call_", "").Split('_');
                         if (callParts.Length == 2)
@@ -273,16 +261,12 @@ public class BotPollingService : BackgroundService
                             int vacancyId2 = int.Parse(callParts[0]);
                             string phone = callParts[1];
 
-                            // 1. ТВОЯ СТАТИСТИКА!
                             _logger.LogInformation($"[СТАТИСТИКА] Юзер {chatId} запросил номер для вакансии ID: {vacancyId2}");
 
-                            // 2. Отвечаем Телеграму
                             await botClient.AnswerCallbackQuery(callbackQuery.Id, cancellationToken: cancellationToken);
 
-                            // 3. Форматируем номер для 100% кликабельности (054... -> +97254...)
                             string callablePhone = phone.StartsWith("0") ? "+972" + phone.Substring(1) : phone;
 
-                            // 4. Отправляем ОСТРОЖНО БЕЗ тегов code, чтобы Telegram сделал его синим для звонка
                             await botClient.SendMessage(
                                 chatId: chatId,
                                 text: $"📞 Контактный номер работодателя:\n\n{callablePhone}\n\n*(Нажмите на номер, чтобы позвонить)*",
@@ -302,13 +286,12 @@ public class BotPollingService : BackgroundService
                         }
 
                         var sb = new System.Text.StringBuilder();
-                        sb.AppendLine("<b>📊 Вакансии по сферам:</b>\n");
+                        sb.AppendLine("<b>📊 Вакансии по разделам:</b>\n");
 
                         string currentCategory = "";
 
                         foreach (var item in stats)
                         {
-                            // Если сфера сменилась — печатаем жирный заголовок
                             if (currentCategory != item.CategoryName)
                             {
                                 currentCategory = item.CategoryName;
@@ -326,16 +309,7 @@ public class BotPollingService : BackgroundService
                             replyMarkup: MenuBuilder.BuildSettingsHub(),
                             cancellationToken: cancellationToken);
                         break;
-
-
-
-
-
-
                 }
-
-                // Обязательно отвечаем Telegram, чтобы кнопка не "висела" в загрузке
-                await botClient.AnswerCallbackQuery(callbackQuery.Id, cancellationToken: cancellationToken);
 
                 await botClient.AnswerCallbackQuery(callbackQuery.Id, cancellationToken: cancellationToken);
             }
