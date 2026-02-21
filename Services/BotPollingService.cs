@@ -62,127 +62,287 @@ public class BotPollingService : BackgroundService
     {
         try
         {
-            // Формируем детальное описание пользователя для логов (Username, если есть, иначе FirstName + ChatId)
-            var userDisplay = update.Message?.From?.Username != null
-                ? $"@{update.Message.From.Username} ({update.Message.Chat.Id})"
-                : update.CallbackQuery?.From?.Username != null
-                    ? $"@{update.CallbackQuery.From.Username} ({update.CallbackQuery.Message?.Chat.Id})"
-                    : $"{update.Message?.From?.FirstName ?? update.CallbackQuery?.From?.FirstName ?? "Гость"} ({update.Message?.Chat.Id ?? update.CallbackQuery?.Message?.Chat.Id})";
-
-            // 1. ОБРАБОТКА ОБЫЧНЫХ СООБЩЕНИЙ (Текст)
             if (update.Type == UpdateType.Message && update.Message?.Text != null)
             {
                 var message = update.Message;
                 var chatId = message.Chat.Id;
-                var text = message.Text.Trim();
+                var text = message.Text;
 
+                // 1. Получаем/создаем пользователя (и обновляем его профиль)
+                var user = await _db.GetOrCreateUserAsync(
+                    chatId,
+                    message.From?.FirstName ?? "Unknown",
+                    message.From?.LastName,
+                    message.From?.Username,
+                    text
+                );
+
+                string userDisplay = string.IsNullOrEmpty(user.Username) ? user.FirstName : $"@{user.Username}";
                 _logger.LogInformation($"[Текст от {userDisplay}]: {text}");
 
+                // text — это сообщение от пользователя
                 if (text.StartsWith("/start"))
                 {
-                    // Ищем реф-код (напр. "/start ref_123")
-                    string? refCode = text.Split(' ').Length > 1 && text.Split(' ')[1].StartsWith("ref_")
-                        ? text.Split(' ')[1].Substring(4)
-                        : null;
+                    // 1. Извлекаем данные из сообщения, чтобы не было "красных линий"
+                    var from = update.Message.From;
+              
+                    var firstName = from?.FirstName ?? "Unknown";
+                    var lastName = from?.LastName;
+                    var username = from?.Username;
 
-                    var user = await _db.GetOrCreateUserAsync(
-                        chatId,
-                        message.From?.FirstName ?? "Гость",
-                        message.From?.LastName,
-                        message.From?.Username,
-                        refCode);
+                    // 2. Достаем реф-код из ссылки (если есть)
+                    string? inviterCode = text.Length > 7 ? text.Substring(7).Trim() : null;
 
-                    var mainMenu = new ReplyKeyboardMarkup(new[]
+                  
+
+                    // 4. Настраиваем нижнее меню (Reply-кнопки)
+                    var replyMenu = new ReplyKeyboardMarkup(new[]
                     {
-                    new KeyboardButton[] { "🔍 Найти работу", "⚙️ Настройки фильтра" },
-                    new KeyboardButton[] { "🎁 Пригласить друга (Premium)" }
-                })
-                    { ResizeKeyboard = true };
+        new KeyboardButton[] { "🔍 Найти работу",  "⚙️ Настройки фильтра" },
+        new KeyboardButton[] { "🎁 Пригласить друга", "📩 Написать админу" } // Рядом, как ты и просил
+    })
+                    {
+                        ResizeKeyboard = true
+                    };
 
-                    await botClient.SendMessage(chatId,
-                        $"Привет, {user.FirstName}! 👋\nДобро пожаловать в WorkWise AI.",
-                        replyMarkup: mainMenu,
+                    await botClient.SendMessage(
+                        chatId: chatId,
+                        text: $"Привет, {user.FirstName}! 👋\n\nЯ — <b>WorkWiseAI</b>. Помогу найти работу в Израиле.\n\n" +
+                              $"Твой код приглашения: <code>{user.RefCode}</code>",
+                        parseMode: ParseMode.Html,
+                        replyMarkup: replyMenu,
                         cancellationToken: cancellationToken);
+
+                    return; // Выходим из метода после обработки /start
                 }
-                else if (text == "⚙️ Настройки фильтра")
+
+                switch (text)
                 {
-                    await botClient.SendMessage(chatId,
-                        "⚙️ **Настройки радара вакансий:**\nВыберите, что хотите настроить:",
-                        parseMode: ParseMode.Markdown,
-                        replyMarkup: MenuBuilder.BuildSettingsHub(),
-                        cancellationToken: cancellationToken);
+                    case "🔍 Найти работу":
+                        await SendJobsBatch(chatId, 0, cancellationToken);
+                        break;
+
+                    case "⚙️ Настройки фильтра":
+                        await botClient.SendMessage(chatId,
+                            "⚙️ <b>Настройки поиска</b>\nВыберите, что хотите настроить:",
+                            parseMode: ParseMode.Html,
+                            replyMarkup: MenuBuilder.BuildSettingsHub(),
+                            cancellationToken: cancellationToken);
+                        break;
+
+                    case "🎁 Пригласить друга":
+                        var u = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
+                        string link = $"https://t.me/{(await botClient.GetMe(cancellationToken)).Username}?start={u.RefCode}";
+                        await botClient.SendMessage(chatId,
+                            $"🎁 <b>Пригласи друга!</b>\n\nТвоя ссылка для приглашения:\n<code>{link}</code>",
+                            parseMode: ParseMode.Html, cancellationToken: cancellationToken);
+                        break;
+
+                    case "📩 Написать админу":
+                        await botClient.SendMessage(chatId,
+                            "📩 <b>Связь с администрацией</b>\n\nПо всем вопросам пишите: @Твой_Ник_Админа",
+                            parseMode: ParseMode.Html, cancellationToken: cancellationToken);
+                        break;
                 }
+
+
             }
-            // 2. ОБРАБОТКА НАЖАТИЙ INLINE-КНОПОК
-            else if (update.Type == UpdateType.CallbackQuery && update.CallbackQuery != null)
+            else if (update.Type == UpdateType.CallbackQuery)
             {
                 var callbackQuery = update.CallbackQuery;
-                var chatId = callbackQuery.Message!.Chat.Id;
+                if (callbackQuery?.Message == null || callbackQuery.Data == null) return;
+
+                var chatId = callbackQuery.Message.Chat.Id;
                 var data = callbackQuery.Data;
 
-                _logger.LogInformation($"[Кнопка от {userDisplay}]: {data}");
+                _logger.LogInformation($"[Callback от {chatId}]: {data}");
 
-                if (data != null)
+                // ИСПОЛЬЗУЕМ ПАТТЕРН-МАТЧИНГ ВМЕСТО ПОРТЯНКИ IF-ELSE
+                // Это ставится вместо старых if/else внутри блока UpdateType.CallbackQuery (строка 130)
+
+                switch (data)
                 {
                     // --- НАВИГАЦИЯ ПО ХАБУ ---
-                    if (data == "settings_hub")
-                    {
+                    case "settings_hub":
                         await botClient.EditMessageText(chatId, callbackQuery.Message.MessageId,
                             "⚙️ **Настройки радара вакансий:**\nВыберите, что хотите настроить:",
                             parseMode: ParseMode.Markdown, replyMarkup: MenuBuilder.BuildSettingsHub(), cancellationToken: cancellationToken);
-                    }
-                    else if (data == "settings_cities")
-                    {
+                        break;
+
+                    case "settings_cities":
                         var allCities = await _db.GetAllCitiesAsync();
                         var userCityIds = await _db.GetUserCityIdsAsync(chatId);
                         await botClient.EditMessageText(chatId, callbackQuery.Message.MessageId,
                             "📍 **Выберите города:**",
                             parseMode: ParseMode.Markdown, replyMarkup: MenuBuilder.BuildCitiesMenu(allCities, userCityIds), cancellationToken: cancellationToken);
-                    }
-                    else if (data == "settings_categories")
-                    {
+                        break;
+
+                    // --- 1. ОТКРЫТИЕ СПИСКА ПАПОК (КАТЕГОРИЙ) ---
+                    case "settings_categories":
                         var allCats = await _db.GetAllCategoriesAsync();
-                        var userCatIds = await _db.GetUserCategoryIdsAsync(chatId);
                         await botClient.EditMessageText(chatId, callbackQuery.Message.MessageId,
-                            "🛠 **Выберите сферы работы:**",
-                            parseMode: ParseMode.Markdown, replyMarkup: MenuBuilder.BuildCategoriesMenu(allCats, userCatIds), cancellationToken: cancellationToken);
-                    }
-                    else if (data == "menu_close")
-                    {
+                            "📂 **Выберите сферу работы**, чтобы посмотреть профессии:",
+                            parseMode: ParseMode.Markdown,
+                            replyMarkup: MenuBuilder.BuildCategoriesMenuForProfessions(allCats),
+                            cancellationToken: cancellationToken);
+                        break;
+
+                    // --- 2. ОТКРЫТИЕ КОНКРЕТНОЙ ПАПКИ (ПРОФЕССИИ) ---
+                    case string s when s.StartsWith("opencat_"):
+                        int catId = int.Parse(s.Replace("opencat_", ""));
+                        var profs = await _db.GetProfessionsByCategoryAsync(catId);
+                        var userProfs = await _db.GetUserProfessionIdsAsync(chatId);
+
+                        await botClient.EditMessageText(chatId, callbackQuery.Message.MessageId,
+                            "🛠 **Отметьте нужные профессии:**",
+                            parseMode: ParseMode.Markdown,
+                            replyMarkup: MenuBuilder.BuildProfessionsMenu(catId, profs, userProfs),
+                            cancellationToken: cancellationToken);
+                        break;
+
+                    // --- 3. ПЕРЕКЛЮЧЕНИЕ ГАЛОЧКИ НА ПРОФЕССИИ ---
+                    case string s when s.StartsWith("prof_"):
+                        // data приходит в формате "prof_15_4" (где 15 - профессия, 4 - категория)
+                        var parts = s.Replace("prof_", "").Split('_');
+                        int profId = int.Parse(parts[0]);
+                        int currentCatId = int.Parse(parts[1]);
+
+                        // Переключаем в БД
+                        await _db.ToggleUserProfessionAsync(chatId, profId);
+
+                        // Получаем обновленные данные и перерисовываем ЭТУ ЖЕ клавиатуру
+                        var updatedProfs = await _db.GetProfessionsByCategoryAsync(currentCatId);
+                        var updatedUserProfs = await _db.GetUserProfessionIdsAsync(chatId);
+
+                        await botClient.EditMessageReplyMarkup(chatId, callbackQuery.Message.MessageId,
+                            replyMarkup: MenuBuilder.BuildProfessionsMenu(currentCatId, updatedProfs, updatedUserProfs),
+                            cancellationToken: cancellationToken);
+                        break;
+
+
+
+
+                    case "settings_depth": // Открываем меню выбора дней
+                                           // Вытаскиваем текущую настройку, чтобы поставить галочку. 
+                                           // Если метода GetUserSearchDepthAsync нет, можно временно передавать 7
+                        var currentUser = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
+                        await botClient.EditMessageText(chatId, callbackQuery.Message.MessageId,
+                            "📅 **За какой период искать вакансии?**",
+                            parseMode: ParseMode.Markdown, replyMarkup: MenuBuilder.BuildSearchDepthMenu(currentUser.SearchDepthDays), cancellationToken: cancellationToken);
+                        break;
+
+                    case "menu_close":
                         await botClient.DeleteMessage(chatId, callbackQuery.Message.MessageId, cancellationToken);
                         await botClient.SendMessage(chatId, "✅ Настройки сохранены!", cancellationToken: cancellationToken);
-                    }
+                        break;
+
                     // --- ПЕРЕКЛЮЧЕНИЕ ГОРОДА ---
-                    else if (data.StartsWith("city_"))
-                    {
-                        int cityId = int.Parse(data.Replace("city_", ""));
+                    case string s when s.StartsWith("city_"):
+                        int cityId = int.Parse(s.Replace("city_", ""));
                         await _db.ToggleUserCityAsync(chatId, cityId);
-
-                        var allCities = await _db.GetAllCitiesAsync();
-                        var userCityIds = await _db.GetUserCityIdsAsync(chatId);
+                        var updatedCities = await _db.GetAllCitiesAsync();
+                        var updatedUserCities = await _db.GetUserCityIdsAsync(chatId);
                         await botClient.EditMessageReplyMarkup(chatId, callbackQuery.Message.MessageId,
-                            replyMarkup: MenuBuilder.BuildCitiesMenu(allCities, userCityIds), cancellationToken: cancellationToken);
-                    }
-                    // --- ПЕРЕКЛЮЧЕНИЕ КАТЕГОРИИ ---
-                    else if (data.StartsWith("cat_"))
-                    {
-                        int catId = int.Parse(data.Replace("cat_", ""));
-                        await _db.ToggleUserCategoryAsync(chatId, catId);
+                            replyMarkup: MenuBuilder.BuildCitiesMenu(updatedCities, updatedUserCities), cancellationToken: cancellationToken);
+                        break;
 
-                        var allCats = await _db.GetAllCategoriesAsync();
-                        var userCatIds = await _db.GetUserCategoryIdsAsync(chatId);
+                
+
+                    // --- ПЕРЕКЛЮЧЕНИЕ ДНЕЙ ---
+                    case string s when s.StartsWith("set_depth_"):
+                        int days = int.Parse(s.Replace("set_depth_", ""));
+                        await _db.UpdateSearchDepthAsync(chatId, days);
                         await botClient.EditMessageReplyMarkup(chatId, callbackQuery.Message.MessageId,
-                            replyMarkup: MenuBuilder.BuildCategoriesMenu(allCats, userCatIds), cancellationToken: cancellationToken);
-                    }
+                            replyMarkup: MenuBuilder.BuildSearchDepthMenu(days), cancellationToken: cancellationToken);
+
+                        // Отвечаем всплывающим уведомлением (AnswerCallbackQuery завершает загрузку кнопки)
+                        await botClient.AnswerCallbackQuery(callbackQuery.Id, $"✅ Срок изменен на {days} дн.", cancellationToken: cancellationToken);
+                        return; // Выходим, чтобы не вызвать AnswerCallbackQuery еще раз в конце метода
+
+                    // --- ПАГИНАЦИЯ (Показать еще) ---
+                    case string s when s.StartsWith("more_jobs_"):
+                        int nextOffset = int.Parse(s.Replace("more_jobs_", ""));
+                        await SendJobsBatch(chatId, nextOffset, cancellationToken);
+                        break;
+
+                    // --- НАЖАТИЕ "ПОЗВОНИТЬ" ---
+                    case string s when s.StartsWith("call_"):
+                        var callParts = s.Replace("call_", "").Split('_');
+                        if (callParts.Length == 2)
+                        {
+                            int vacancyId2 = int.Parse(callParts[0]);
+                            string phone = callParts[1];
+
+                            // 1. ТВОЯ СТАТИСТИКА!
+                            _logger.LogInformation($"[СТАТИСТИКА] Юзер {chatId} запросил номер для вакансии ID: {vacancyId2}");
+
+                            // 2. Отвечаем Телеграму
+                            await botClient.AnswerCallbackQuery(callbackQuery.Id, cancellationToken: cancellationToken);
+
+                            // 3. Форматируем номер для 100% кликабельности (054... -> +97254...)
+                            string callablePhone = phone.StartsWith("0") ? "+972" + phone.Substring(1) : phone;
+
+                            // 4. Отправляем ОСТРОЖНО БЕЗ тегов code, чтобы Telegram сделал его синим для звонка
+                            await botClient.SendMessage(
+                                chatId: chatId,
+                                text: $"📞 Контактный номер работодателя:\n\n{callablePhone}\n\n*(Нажмите на номер, чтобы позвонить)*",
+                                parseMode: ParseMode.Markdown,
+                                cancellationToken: cancellationToken
+                            );
+                        }
+                        break;
+
+                    case "stats_view":
+                        var stats = await _db.GetGroupedStatisticsAsync();
+
+                        if (!stats.Any())
+                        {
+                            await botClient.AnswerCallbackQuery(callbackQuery.Id, "Вакансий пока нет", showAlert: true);
+                            break;
+                        }
+
+                        var sb = new System.Text.StringBuilder();
+                        sb.AppendLine("<b>📊 Вакансии по сферам:</b>\n");
+
+                        string currentCategory = "";
+
+                        foreach (var item in stats)
+                        {
+                            // Если сфера сменилась — печатаем жирный заголовок
+                            if (currentCategory != item.CategoryName)
+                            {
+                                currentCategory = item.CategoryName;
+                                sb.AppendLine($"\n📂 <b>{currentCategory.ToUpper()}</b>");
+                            }
+
+                            sb.AppendLine($"  ├ {item.ProfessionName}: <b>{item.Count}</b>");
+                        }
+
+                        await botClient.EditMessageText(
+                            chatId: chatId,
+                            messageId: callbackQuery.Message!.MessageId,
+                            text: sb.ToString(),
+                            parseMode: ParseMode.Html,
+                            replyMarkup: MenuBuilder.BuildSettingsHub(),
+                            cancellationToken: cancellationToken);
+                        break;
+
+
+
+
+
+
                 }
 
                 // Обязательно отвечаем Telegram, чтобы кнопка не "висела" в загрузке
+                await botClient.AnswerCallbackQuery(callbackQuery.Id, cancellationToken: cancellationToken);
+
                 await botClient.AnswerCallbackQuery(callbackQuery.Id, cancellationToken: cancellationToken);
             }
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, $"❌ Ошибка обработки апдейта {update.Id}");
+            _logger.LogError(ex, "Ошибка при обработке Update");
         }
     }
 
@@ -198,4 +358,95 @@ public class BotPollingService : BackgroundService
         _logger.LogError(errorMessage);
         return Task.CompletedTask;
     }
+
+
+
+
+
+
+    private async Task SendJobsBatch(long chatId, int offset, CancellationToken ct)
+    {
+        try
+        {
+            const int pageSize = 5;
+
+            // Если это первый клик "Найти работу"
+            if (offset == 0)
+            {
+                var stats = await _db.GetStatsAsync(chatId);
+
+                if (stats.filtered == 0)
+                {
+                    await _botClient.SendMessage(chatId,
+                        $"🔍 По твоим фильтрам ничего не нашли за {stats.days} дн.\n" +
+                        $"<i>(Всего в базе за этот срок: {stats.global} шт.)</i>",
+                        parseMode: ParseMode.Html, cancellationToken: ct);
+                    return;
+                }
+
+                await _botClient.SendMessage(chatId,
+                    $"📊 Найдено: <b>{stats.filtered}</b> / {stats.global} вакансий\n" +
+                    $"📅 За последние {stats.days} дн.",
+                    parseMode: ParseMode.Html, cancellationToken: ct);
+            }
+
+            // Получаем пачку вакансий
+            var (vacancies, depth) = await _db.GetUserVacanciesAsync(chatId, pageSize, offset);
+
+            foreach (var v in vacancies)
+            {
+                // Форматируем телефон для кликабельности (+972)
+                string raw = v.PhoneNumber?.Trim().Replace(" ", "").Replace("-", "").Replace("+", "") ?? "";
+                string displayPhone = string.IsNullOrWhiteSpace(raw) ? "" :
+                    (raw.StartsWith("0") ? "+972" + raw.Substring(1) : "+" + raw);
+
+                string waNumber = raw.StartsWith("0") ? "972" + raw.Substring(1) : raw;
+
+                // Зарплата с твоей переменной v.Currency
+                string salaryText = (v.SalaryPerHour.HasValue && v.SalaryPerHour > 0)
+                    ? $"{v.SalaryPerHour} {v.Currency}/час" : "Не указана";
+
+                // Собираем текст по твоему формату (номер после даты)
+                var messageText = $"<b>📌 {v.Title ?? "Вакансия"}</b>\n" +
+                                  $"💰 ЗП: {salaryText}\n" +
+                                  $"📍 Город: {v.CityName ?? "Не указан"}\n" +
+                                  $"🕒 График: {v.Schedule ?? "-"}\n" +
+                                  $"📅 Дата: {v.CreatedAt:dd.MM.yyyy}\n" +
+                                  $"📞 {displayPhone}\n\n" +
+                                  $"{v.CleanText?.Replace("<", "&lt;").Replace(">", "&gt;")}";
+
+                // Кнопки: WhatsApp и Facebook
+                var row = new List<InlineKeyboardButton>();
+                if (!string.IsNullOrWhiteSpace(waNumber))
+                    row.Add(InlineKeyboardButton.WithUrl("💬 WhatsApp", $"https://wa.me/{waNumber}"));
+
+                if (!string.IsNullOrWhiteSpace(v.PostUrl))
+                    row.Add(InlineKeyboardButton.WithUrl("🔵 Facebook", v.PostUrl));
+
+                await _botClient.SendMessage(
+                    chatId: chatId,
+                    text: messageText,
+                    parseMode: ParseMode.Html,
+                    replyMarkup: new InlineKeyboardMarkup(row.ToArray()),
+                    cancellationToken: ct);
+            }
+
+            // Кнопка пагинации
+            if (vacancies.Count == pageSize)
+            {
+                var moreBtn = new InlineKeyboardMarkup(
+                    InlineKeyboardButton.WithCallbackData("➕ Показать еще 5", $"more_jobs_{offset + pageSize}")
+                );
+                await _botClient.SendMessage(chatId, "👇 Листать дальше:", replyMarkup: moreBtn, cancellationToken: ct);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "[SendJobsBatch] Ошибка");
+        }
+    }
+
+
+
+
 }

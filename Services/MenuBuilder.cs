@@ -10,10 +10,23 @@ public static class MenuBuilder
     {
         return new InlineKeyboardMarkup(new[]
         {
-            new[] { InlineKeyboardButton.WithCallbackData("📍 Настроить Города", "settings_cities") },
-            new[] { InlineKeyboardButton.WithCallbackData("🛠 Настроить Сферы работы", "settings_categories") },
-            new[] { InlineKeyboardButton.WithCallbackData("✅ Закрыть настройки", "menu_close") }
-        });
+        // 1 ряд: Основные фильтры
+        new[]
+        {
+            InlineKeyboardButton.WithCallbackData("📍 Города", "settings_cities"),
+            InlineKeyboardButton.WithCallbackData("🛠 Сферы", "settings_categories")
+        },
+        
+        // 2 ряд: Настройка глубины поиска
+        new[] { InlineKeyboardButton.WithCallbackData("📅 Срок поиска", "settings_depth") },
+        
+        // 3 ряд: Статистика (на всю ширину)
+        new[] { InlineKeyboardButton.WithCallbackData("📊 Статистика вакансий", "stats_view") },
+
+       
+        // 5 ряд: Выход
+        new[] { InlineKeyboardButton.WithCallbackData("✅ Закрыть настройки", "menu_close") }
+    });
     }
 
     // 2. Меню выбора городов (в два столбца)
@@ -51,6 +64,55 @@ public static class MenuBuilder
         }
 
         keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("🔙 Назад", "settings_hub") });
+        return new InlineKeyboardMarkup(keyboard);
+    }
+
+    public static InlineKeyboardMarkup BuildSearchDepthMenu(int currentDepth)
+    {
+        var periods = new Dictionary<int, string>
+    {
+        { 1, "24 часа" },
+        { 3, "3 дня" },
+        { 7, "7 дней" }
+       
+    };
+
+        var keyboard = new List<InlineKeyboardButton[]>();
+        foreach (var period in periods)
+        {
+            string text = period.Key == currentDepth ? $"✅ {period.Value}" : period.Value;
+            keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData(text, $"set_depth_{period.Key}") });
+        }
+
+        keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("🔙 Назад", "settings_hub") });
+        return new InlineKeyboardMarkup(keyboard);
+    }
+
+    // 1. Первый уровень: Папки категорий (без галочек)
+    public static InlineKeyboardMarkup BuildCategoriesMenuForProfessions(List<JobCategory> categories)
+    {
+        var keyboard = new List<InlineKeyboardButton[]>();
+        foreach (var cat in categories)
+        {
+            // Отправляем opencat_{Id}, чтобы бот понял, какую папку открыть
+            keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData($"📂 {cat.Name}", $"opencat_{cat.Id}") });
+        }
+        keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("🔙 Назад в настройки", "settings_hub") });
+        return new InlineKeyboardMarkup(keyboard);
+    }
+
+    // 2. Второй уровень: Профессии с галочками (внутри выбранной категории)
+    public static InlineKeyboardMarkup BuildProfessionsMenu(int categoryId, List<DictProfession> professions, List<int> userProfIds)
+    {
+        var keyboard = new List<InlineKeyboardButton[]>();
+        foreach (var prof in professions)
+        {
+            string text = userProfIds.Contains(prof.Id) ? $"✅ {prof.Name}" : prof.Name;
+            // Передаем и ID профессии (для переключения), и ID категории (чтобы не уйти с экрана)
+            keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData(text, $"prof_{prof.Id}_{categoryId}") });
+        }
+        // Кнопка возврата на уровень выше (к списку папок)
+        keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("🔙 Назад к сферам", "settings_categories") });
         return new InlineKeyboardMarkup(keyboard);
     }
 }

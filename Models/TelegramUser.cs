@@ -18,5 +18,7 @@ namespace WorkWiseAI.Models
 
         public List<int> SelectedCityIds { get; set; } = new();
         public List<int> SelectedCategoryIds { get; set; } = new();
+
+        public int SearchDepthDays { get; set; } = 7;
     }
 }
