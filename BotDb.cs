@@ -93,9 +93,9 @@ public class BotDb
 
             var insertSql = @"
         INSERT INTO ""TelegramUsers"" 
-        (""ChatId"", ""FirstName"", ""LastName"", ""Username"", ""RefCode"", ""InvitedByRefCode"", ""HasPremiumAlerts"", ""SearchDepthDays"")
+        (""ChatId"", ""FirstName"", ""LastName"", ""Username"", ""RefCode"", ""InvitedByRefCode"", ""HasPremiumAlerts"", ""SearchDepthDays"", ""IsAlertsEnabled"")
         VALUES 
-        (@ChatId, @FirstName, @LastName, @Username, @RefCode, @InvitedByRefCode, @HasPremiumAlerts, 7)";
+        (@ChatId, @FirstName, @LastName, @Username, @RefCode, @InvitedByRefCode, @HasPremiumAlerts, 7, false)";
 
             await conn.ExecuteAsync(insertSql, new
             {
@@ -119,7 +119,8 @@ public class BotDb
                 RefCode = newRefCode,
                 InvitedByRefCode = inviterRefCode,
                 HasPremiumAlerts = false,
-                SearchDepthDays = 7
+                SearchDepthDays = 7,
+                IsAlertsEnabled = false
             };
 
             return (newUser, inviterChatIdToNotify);
@@ -403,6 +404,133 @@ public class BotDb
 
         var result = await conn.QueryAsync<(string CategoryName, string ProfessionName, int Count)>(sql);
         return result.ToList();
+    }
+
+    public async Task ToggleAlertsAsync(long chatId, bool isEnabled)
+    {
+        using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync();
+
+        await conn.ExecuteAsync(
+            "UPDATE \"TelegramUsers\" SET \"IsAlertsEnabled\" = @IsEnabled WHERE \"ChatId\" = @ChatId",
+            new { IsEnabled = isEnabled, ChatId = chatId });
+    }
+
+    // 1. Получаем всех юзеров, у которых есть Premium и включена рассылка
+    public async Task<List<TelegramUser>> GetUsersForAlertsAsync()
+    {
+        using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync();
+
+        return (await conn.QueryAsync<TelegramUser>(
+            "SELECT * FROM \"TelegramUsers\" WHERE \"HasPremiumAlerts\" = true AND \"IsAlertsEnabled\" = true"
+        )).ToList();
+    }
+
+    // 2. Ищем новые вакансии строго по фильтрам юзера (Города и Профессии)
+    public async Task<List<Vacancy>> GetUnsentVacanciesForUserAsync(long chatId)
+    {
+        using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync();
+
+        // Учитываем, что в UserSearchProfessions колонка называется UserId, а в UserSearchCities - ChatId (исходя из твоего BotDb)
+        var sql = @"
+            SELECT v.*, c.""NameRu"" as CityName
+            FROM ""Vacancies"" v
+            LEFT JOIN ""DictCities"" c ON v.""CityId"" = c.""Id""
+            WHERE v.""AiStatus"" = 1 
+              AND v.""CreatedAt"" >= NOW() - INTERVAL '1 days'
+              AND NOT EXISTS (
+                  SELECT 1 FROM ""UserVacancyNotifications"" uvn 
+                  WHERE uvn.""ChatId"" = @ChatId AND uvn.""VacancyId"" = v.""Id""
+              )
+              AND (
+                  NOT EXISTS (SELECT 1 FROM ""UserSearchCities"" usc WHERE usc.""ChatId"" = @ChatId) 
+                  OR v.""CityId"" IN (SELECT ""CityId"" FROM ""UserSearchCities"" WHERE ""ChatId"" = @ChatId)
+              )
+              AND (
+                  NOT EXISTS (SELECT 1 FROM ""UserSearchProfessions"" usp WHERE usp.""UserId"" = @ChatId) 
+                  OR v.""ProfessionId"" IN (SELECT ""ProfessionId"" FROM ""UserSearchProfessions"" WHERE ""UserId"" = @ChatId)
+              )
+            ORDER BY v.""CreatedAt"" DESC 
+            LIMIT 5;";
+
+        return (await conn.QueryAsync<Vacancy>(sql, new { ChatId = chatId })).ToList();
+    }
+
+    // 3. Записываем в БД, что вакансия отправлена
+  
+
+    // Получаем пачку вакансий из очереди (по 10 штук за раз, чтобы не перегружать память)
+    public async Task<List<(int QueueId, int VacancyId, int CityId, int ProfessionId)>> GetPendingAlertsAsync()
+    {
+        using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync();
+
+        var sql = @"SELECT ""Id"" as QueueId, ""VacancyId"", ""CityId"", ""ProfessionId"" 
+                    FROM ""VacancyAlertQueue"" ORDER BY ""CreatedAt"" ASC LIMIT 10";
+
+        return (await conn.QueryAsync<(int, int, int, int)>(sql)).ToList();
+    }
+
+    // Удаляем вакансию из очереди после обработки
+    public async Task RemoveFromAlertQueueAsync(int queueId)
+    {
+        using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync();
+        await conn.ExecuteAsync(@"DELETE FROM ""VacancyAlertQueue"" WHERE ""Id"" = @QueueId", new { QueueId = queueId });
+    }
+
+    // Получаем саму вакансию для отправки
+    public async Task<Vacancy?> GetVacancyByIdAsync(int vacancyId)
+    {
+        using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync();
+        var sql = @"SELECT v.*, c.""NameRu"" as CityName FROM ""Vacancies"" v 
+                    LEFT JOIN ""DictCities"" c ON v.""CityId"" = c.""Id"" 
+                    WHERE v.""Id"" = @Vid";
+        return await conn.QuerySingleOrDefaultAsync<Vacancy>(sql, new { Vid = vacancyId });
+    }
+
+    // 1. Ищем ChatId юзеров, которым подходит конкретная вакансия
+    public async Task<List<long>> GetMatchingUsersForVacancyAsync(int cityId, int profId)
+    {
+        using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync();
+
+        var sql = @"
+        SELECT u.""ChatId""
+        FROM ""TelegramUsers"" u
+        WHERE u.""HasPremiumAlerts"" = true 
+          AND u.""IsAlertsEnabled"" = true
+          
+          -- Фильтр по городу
+          AND (
+              @CityId = 1 -- Если сама вакансия ""Весь Израиль"", она подходит всем
+              OR NOT EXISTS (SELECT 1 FROM ""UserSearchCities"" usc WHERE usc.""ChatId"" = u.""ChatId"") -- Если у юзера не выбраны города
+              OR EXISTS (SELECT 1 FROM ""UserSearchCities"" usc WHERE usc.""ChatId"" = u.""ChatId"" AND usc.""CityId"" IN (@CityId, 1)) -- Если юзер выбрал этот город ИЛИ ""Весь Израиль""
+          )
+          
+          -- Фильтр по профессии (учитываем, что колонка называется UserId)
+          AND (
+              NOT EXISTS (SELECT 1 FROM ""UserSearchProfessions"" usp WHERE usp.""UserId"" = u.""ChatId"") 
+              OR EXISTS (SELECT 1 FROM ""UserSearchProfessions"" usp WHERE usp.""UserId"" = u.""ChatId"" AND usp.""ProfessionId"" = @ProfId)
+          )";
+
+        return (await conn.QueryAsync<long>(sql, new { CityId = cityId, ProfId = profId })).ToList();
+    }
+
+
+
+    // 2. Записываем в журнал, что мы уже отправили эту вакансию этому юзеру
+    public async Task MarkVacancyAsSentAsync(long chatId, int vacancyId)
+    {
+        using var conn = new NpgsqlConnection(_connectionString);
+        await conn.OpenAsync();
+
+        await conn.ExecuteAsync(
+            "INSERT INTO \"UserVacancyNotifications\" (\"ChatId\", \"VacancyId\") VALUES (@ChatId, @VacancyId) ON CONFLICT DO NOTHING",
+            new { ChatId = chatId, VacancyId = vacancyId });
     }
 
 }

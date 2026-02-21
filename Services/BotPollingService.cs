@@ -133,10 +133,11 @@ public class BotPollingService : BackgroundService
                         break;
 
                     case "⚙️ Настройки фильтра":
+                        var (userForTextMenu, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
                         await botClient.SendMessage(chatId,
                             "⚙️ <b>Настройки поиска</b>\nВыберите, что хотите настроить:",
                             parseMode: ParseMode.Html,
-                            replyMarkup: MenuBuilder.BuildSettingsHub(),
+                            replyMarkup: MenuBuilder.BuildSettingsHub(userForTextMenu),
                             cancellationToken: cancellationToken);
                         break;
 
@@ -169,9 +170,12 @@ public class BotPollingService : BackgroundService
                 switch (data)
                 {
                     case "settings_hub":
+                        var (hubUser, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
                         await botClient.EditMessageText(chatId, callbackQuery.Message.MessageId,
                             "⚙️ **Настройки радара вакансий:**\nВыберите, что хотите настроить:",
-                            parseMode: ParseMode.Markdown, replyMarkup: MenuBuilder.BuildSettingsHub(), cancellationToken: cancellationToken);
+                            parseMode: ParseMode.Markdown,
+                            replyMarkup: MenuBuilder.BuildSettingsHub(hubUser),
+                            cancellationToken: cancellationToken);
                         break;
 
                     case "settings_cities":
@@ -300,15 +304,50 @@ public class BotPollingService : BackgroundService
 
                             sb.AppendLine($"  ├ {item.ProfessionName}: <b>{item.Count}</b>");
                         }
+                        var (statsUser, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
 
                         await botClient.EditMessageText(
                             chatId: chatId,
                             messageId: callbackQuery.Message!.MessageId,
                             text: sb.ToString(),
                             parseMode: ParseMode.Html,
-                            replyMarkup: MenuBuilder.BuildSettingsHub(),
+                            replyMarkup: MenuBuilder.BuildSettingsHub(statsUser),
                             cancellationToken: cancellationToken);
                         break;
+
+                       
+
+              
+
+                    case "toggle_alerts":
+                    var (alertUser, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
+                    
+                    // ПРОВЕРКА НА PREMIUM
+                    if (!alertUser.HasPremiumAlerts)
+                    {
+                        // Выводим всплывающее окно (alert)
+                        await botClient.AnswerCallbackQuery(
+                            callbackQuery.Id, 
+                            "⭐️ Эта функция доступна только с Premium!\n\nНажмите «🎁 Пригласить друга» в главном меню, чтобы получить доступ.", 
+                            showAlert: true, 
+                            cancellationToken: cancellationToken);
+                        return; // Прерываем выполнение
+                    }
+
+                    // Если Premium есть — меняем статус на противоположный
+                    bool newState = !alertUser.IsAlertsEnabled;
+                    await _db.ToggleAlertsAsync(chatId, newState);
+                    alertUser.IsAlertsEnabled = newState; // обновляем локально для меню
+
+                    // Обновляем кнопку в меню
+                    await botClient.EditMessageReplyMarkup(chatId, callbackQuery.Message.MessageId,
+                        replyMarkup: MenuBuilder.BuildSettingsHub(alertUser), cancellationToken: cancellationToken);
+
+                    // Уведомляем юзера
+                    await botClient.AnswerCallbackQuery(callbackQuery.Id, 
+                        newState ? "✅ Рассылка свежих вакансий ВКЛЮЧЕНА" : "🔕 Рассылка ВЫКЛЮЧЕНА", 
+                        cancellationToken: cancellationToken);
+                    break;
                 }
 
                 await botClient.AnswerCallbackQuery(callbackQuery.Id, cancellationToken: cancellationToken);

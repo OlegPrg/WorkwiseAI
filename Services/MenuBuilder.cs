@@ -6,29 +6,33 @@ namespace WorkWiseAI.Services;
 public static class MenuBuilder
 {
     // 1. Главный хаб настроек (выбор между Городами и Категориями)
-    public static InlineKeyboardMarkup BuildSettingsHub()
+    // Передаем юзера, чтобы знать статус его уведомлений
+    public static InlineKeyboardMarkup BuildSettingsHub(TelegramUser user)
     {
+        string alertBtnText = user.IsAlertsEnabled ? "⚡️ Свежие вакансии: ВКЛ" : "⚡️ Свежие вакансии: ВЫКЛ";
+
         return new InlineKeyboardMarkup(new[]
         {
-        // 1 ряд: Основные фильтры
-        new[]
-        {
-            InlineKeyboardButton.WithCallbackData("📍 Города", "settings_cities"),
-            InlineKeyboardButton.WithCallbackData("💼 Профессии", "settings_categories")
-        },
-        
-        // 2 ряд: Настройка глубины поиска
-        new[] { InlineKeyboardButton.WithCallbackData("📅 Срок поиска", "settings_depth") },
-        
-        // 3 ряд: Статистика (на всю ширину)
-        new[] { InlineKeyboardButton.WithCallbackData("📊 Статистика вакансий", "stats_view") },
+            // 1 ряд: Основные фильтры
+            new[]
+            {
+                InlineKeyboardButton.WithCallbackData("📍 Города", "settings_cities"),
+                InlineKeyboardButton.WithCallbackData("💼 Профессии", "settings_categories")
+            },
+            
+            // 2 ряд: Настройка глубины поиска
+            new[] { InlineKeyboardButton.WithCallbackData("📅 Срок поиска", "settings_depth") },
 
-       
-        // 5 ряд: Выход
-        new[] { InlineKeyboardButton.WithCallbackData("✅ Закрыть настройки", "menu_close") }
-    });
+            // 3 ряд: Настройка уведомлений
+            new[] { InlineKeyboardButton.WithCallbackData(alertBtnText, "toggle_alerts") },
+            
+            // 4 ряд: Статистика 
+            new[] { InlineKeyboardButton.WithCallbackData("📊 Статистика вакансий", "stats_view") },
+
+            // 5 ряд: Выход
+            new[] { InlineKeyboardButton.WithCallbackData("✅ Закрыть настройки", "menu_close") }
+        });
     }
-
     // 2. Меню выбора городов (в два столбца)
     public static InlineKeyboardMarkup BuildCitiesMenu(List<DictCity> allCities, List<int> selectedIds)
     {

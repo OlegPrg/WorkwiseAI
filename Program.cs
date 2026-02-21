@@ -30,5 +30,7 @@ builder.Services.AddSingleton<ITelegramBotClient>(new TelegramBotClient(botToken
 // 3. Регистрируем фоновую службу бота
 builder.Services.AddHostedService<BotPollingService>();
 
+builder.Services.AddHostedService<VacancyAlertService>();
+
 var host = builder.Build();
 host.Run();
