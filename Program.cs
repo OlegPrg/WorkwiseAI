@@ -4,7 +4,16 @@ using Telegram.Bot.Types;
 using WorkWiseAI.Data;
 using WorkWiseAI.Services;
 
+
+
+
 var builder = WebApplication.CreateBuilder(args);
+
+// В Program.cs
+builder.Logging.ClearProviders();
+builder.Logging.AddConsole();
+builder.Logging.AddFilter("Microsoft", LogLevel.Warning); // Скрывает инфо-логи Microsoft
+builder.Logging.AddFilter("System", LogLevel.Warning);    // Скрывает инфо-логи System
 
 // Данные берем из конфига
 var connectionString = builder.Configuration.GetConnectionString("DefaultConnection");

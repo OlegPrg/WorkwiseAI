@@ -27,6 +27,7 @@ public class UpdateHandler
     {
         try
         {
+            Console.WriteLine($"[DEBUG RAW] Update Type: {update.Type} | ID: {update.Id}");
             if (update.Type == UpdateType.Message && update.Message?.Text != null)
             {
                 await HandleMessage(update.Message);
@@ -46,6 +47,10 @@ public class UpdateHandler
     {
         var chatId = message.Chat.Id;
         var text = message.Text!;
+        Console.WriteLine($"{chatId} {text}");
+       
+
+
         long adminChatId = _config.GetValue<long>("AdminChatId");
 
         // --- 1. ПРОВЕРКА: Не отвечает ли Админ юзеру? ---
@@ -62,6 +67,79 @@ public class UpdateHandler
                     return;
                 }
             }
+        }
+
+        // --- ПРОВЕРКА КОМАНД РАССЫЛКИ ДЛЯ АДМИНА ---
+        if (chatId == adminChatId && text.StartsWith("broadcast"))
+        {
+            if (text.Contains("broadcast_test="))
+                {
+            
+                    if (int.TryParse(text.Split('=')[1], out int msgId))
+                    {
+                        var msgText = await _db.GetBroadcastMessageAsync(msgId);
+                        if (msgText != null)
+                        {
+                            var markup = new InlineKeyboardMarkup(InlineKeyboardButton.WithCallbackData("⚙️ Перейти в настройки", "settings_hub"));
+                            await _botClient.SendMessage(chatId, $"🛠 <b>ТЕСТ РАССЫЛКИ #{msgId}:</b>\n\n{msgText}", ParseMode.Html, replyMarkup: markup);
+                        }
+                        else
+                        {
+                            await _botClient.SendMessage(chatId, $"❌ Сообщение с ID {msgId} не найдено в БД.");
+                        }
+                    }
+                    else
+                    {
+                        await _botClient.SendMessage(chatId, "⚠️ Ошибка формата. Используйте: /broadcast_test=1");
+                    }
+                    return; // Прерываем дальнейшую обработку
+                }
+
+                if (text.StartsWith("broadcast_alerts="))
+                {
+                    if (int.TryParse(text.Split('=')[1], out int msgId))
+                    {
+                        var msgText = await _db.GetBroadcastMessageAsync(msgId);
+                        if (msgText != null)
+                        {
+                            await _botClient.SendMessage(chatId, $"⏳ <b>Запуск...</b>\nНачинаю рассылку сообщения #{msgId} пользователям без Premium.");
+
+                            var targetUsers = await _db.GetUsersWithoutPremiumAsync();
+                            var markup = new InlineKeyboardMarkup(InlineKeyboardButton.WithCallbackData("⚙️ Перейти в настройки", "settings_hub"));
+
+                            // Запускаем рассылку в фоне, чтобы Webhook мгновенно вернул ответ "200 OK" серверу Telegram
+                            _ = Task.Run(async () =>
+                            {
+                                int sentCount = 0;
+                                foreach (var userId in targetUsers)
+                                {
+                                    try
+                                    {
+                                        await _botClient.SendMessage(userId, msgText, ParseMode.Html, replyMarkup: markup);
+                                        sentCount++;
+                                        await Task.Delay(100); // 10 сообщений в секунду - безопасно для Telegram
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _logger.LogWarning($"Ошибка рассылки юзеру {userId}: {ex.Message}");
+                                    }
+                                }
+                                await _botClient.SendMessage(chatId, $"✅ <b>Рассылка #{msgId} завершена!</b>\nУспешно доставлено: {sentCount} из {targetUsers.Count}.");
+                            });
+                        }
+                        else
+                        {
+                            await _botClient.SendMessage(chatId, $"❌ Сообщение с ID {msgId} не найдено в БД.");
+                        }
+                    }
+                    else
+                    {
+                        await _botClient.SendMessage(chatId, "⚠️ Ошибка формата. Используйте: /broadcast_alerts=1");
+                    }
+                    return; // Прерываем дальнейшую обработку
+                }
+
+
         }
 
         // --- 2. Реферальный код и регистрация ---
@@ -284,11 +362,12 @@ public class UpdateHandler
     private async Task HandleToggleAlerts(long chatId, int messageId, string queryId)
     {
         var (user, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
-        if (!user.HasPremiumAlerts)
+     /*   if (!user.HasPremiumAlerts)
         {
             await _botClient.AnswerCallbackQuery(queryId, "⭐️ Доступно только с Premium!\nПригласите друга для активации.", showAlert: true);
             return;
         }
+     */
 
         bool newState = !user.IsAlertsEnabled;
         await _db.ToggleAlertsAsync(chatId, newState);
@@ -303,4 +382,8 @@ public class UpdateHandler
         new KeyboardButton[] { "🎁 Пригласить друга", "📩 Написать админу" }
     })
     { ResizeKeyboard = true };
+
+
+
+ 
 }

@@ -597,4 +597,21 @@ public class BotDb
             throw;
         }
     }
+
+    public async Task<List<long>> GetUsersWithoutPremiumAsync()
+    {
+        using var connection = new NpgsqlConnection(_connectionString); // Или используй свой метод создания подключения, если он вынесен отдельно (например, CreateConnection)
+        const string sql = @"SELECT ""ChatId"" FROM ""TelegramUsers"" WHERE ""HasPremiumAlerts"" = false;";
+        var result = await connection.QueryAsync<long>(sql);
+        return result.ToList();
+    }
+
+public async Task<string?> GetBroadcastMessageAsync(int messageId)
+{
+    using var connection = new NpgsqlConnection(_connectionString);
+    const string sql = @"SELECT ""MessageText"" FROM ""BroadcastMessages"" WHERE ""Id"" = @Id;";
+    return await connection.QueryFirstOrDefaultAsync<string>(sql, new { Id = messageId });
+}
+
+
 }
