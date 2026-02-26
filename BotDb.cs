@@ -1,6 +1,7 @@
 ﻿using Dapper;
 using Microsoft.Extensions.Logging;
 using Npgsql;
+using Telegram.Bot.Types;
 using WorkWiseAI.Models;
 
 namespace WorkWiseAI.Data;
@@ -109,6 +110,9 @@ public class BotDb
             });
 
             _logger.LogInformation($"✅ Зарегистрирован новый юзер: {userDisplay}");
+
+            await ToggleUserCityAsync(chatId, 1);
+            await ToggleUserProfessionAsync(chatId, 86);
 
             var newUser = new TelegramUser
             {
@@ -533,4 +537,64 @@ public class BotDb
             new { ChatId = chatId, VacancyId = vacancyId });
     }
 
+    public class DailyStatDto
+    {
+        public DateTime DateVal { get; set; }
+        public int NewUsers { get; set; }
+        public int NewVacancies { get; set; }
+    }
+
+    public async Task<(int TotalUsers, int TotalVacancies, List<DailyStatDto> DailyStats)> GetAdminStatsAsync()
+    {
+        try
+        {
+            using var conn = new NpgsqlConnection(_connectionString);
+            await conn.OpenAsync();
+
+            int totalUsers = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM \"TelegramUsers\"");
+
+            // Добавили public и фильтр по AiStatus
+            int totalVacancies = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM public.\"Vacancies\" WHERE \"AiStatus\" = 1");
+
+            var sql = @"
+                WITH Dates AS (
+                    SELECT (CURRENT_DATE - (i || ' days')::interval)::timestamp AS ""DateVal""
+                    FROM generate_series(0, 6) i
+                ),
+                UserStats AS (
+                    SELECT date_trunc('day', ""CreatedAt"")::timestamp AS ""DateVal"", COUNT(*)::int AS ""NewUsers""
+                    FROM ""TelegramUsers""
+                    WHERE ""CreatedAt"" >= CURRENT_DATE - INTERVAL '7 days'
+                    GROUP BY date_trunc('day', ""CreatedAt"")::timestamp
+                ),
+                VacancyStats AS (
+                    SELECT date_trunc('day', ""CreatedAt"")::timestamp AS ""DateVal"", COUNT(*)::int AS ""NewVacancies""
+                    FROM public.""Vacancies""
+                    WHERE ""CreatedAt"" >= CURRENT_DATE - INTERVAL '7 days' AND ""AiStatus"" = 1
+                    GROUP BY date_trunc('day', ""CreatedAt"")::timestamp
+                )
+                SELECT 
+                    d.""DateVal"",
+                    COALESCE(u.""NewUsers"", 0) AS ""NewUsers"",
+                    COALESCE(v.""NewVacancies"", 0) AS ""NewVacancies""
+                FROM Dates d
+                LEFT JOIN UserStats u ON d.""DateVal"" = u.""DateVal""
+                LEFT JOIN VacancyStats v ON d.""DateVal"" = v.""DateVal""
+                ORDER BY d.""DateVal"" DESC;";
+
+            var dailyStats = (await conn.QueryAsync<DailyStatDto>(sql)).ToList();
+
+            return (totalUsers, totalVacancies, dailyStats);
+        }
+        catch (PostgresException pgEx)
+        {
+            _logger.LogError(pgEx, $"[DB ERROR] Ошибка PostgreSQL при получении статистики админа. State: {pgEx.SqlState}");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "[DB ERROR] Критическая ошибка БД при получении статистики админа.");
+            throw;
+        }
+    }
 }

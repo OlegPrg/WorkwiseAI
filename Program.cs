@@ -25,6 +25,9 @@ builder.Services.AddSingleton<UpdateHandler>();
 
 // Фоновая служба рассылок остается
 builder.Services.AddHostedService<VacancyAlertService>();
+builder.Services.AddHostedService<AdminStatsService>();
+
+
 
 var app = builder.Build();
 
@@ -36,19 +39,35 @@ app.MapPost("/bot", async ([FromBody] Update update, [FromServices] UpdateHandle
 });
 
 // Автоматическая установка Webhook при старте приложения
+// Автоматическая установка Webhook с циклом повторений
 app.Lifetime.ApplicationStarted.Register(async () =>
 {
-    try
+    // Сюда можно вытащить URL из конфига, если он там есть
+    var webhookUrl = "https://olegit.tech/bot";
+    bool success = false;
+    int retryCount = 0;
+
+    while (!success)
     {
-        using var scope = app.Services.CreateScope();
-        var botClient = scope.ServiceProvider.GetRequiredService<ITelegramBotClient>();
-        await botClient.SetWebhook(webhookUrl);
-        Console.WriteLine($"🚀 Webhook установлен на: {webhookUrl}");
-    }
-    catch (Exception ex)
-    {
-        // Теперь если Telegram не ответит, бот не упадет, а просто напишет ошибку в лог
-        Console.WriteLine($"⚠️ Не удалось установить Webhook: {ex.Message}");
+        retryCount++;
+        try
+        {
+            using var scope = app.Services.CreateScope();
+            var botClient = scope.ServiceProvider.GetRequiredService<ITelegramBotClient>();
+
+            // Пытаемся установить вебхук
+            await botClient.SetWebhook(webhookUrl);
+
+            Console.WriteLine($"🚀 Webhook успешно установлен на: {webhookUrl} (Попытка {retryCount})");
+            success = true; // Выходим из цикла
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"⚠️ Попытка {retryCount}: Telegram пока недоступен. Повтор через 5 секунд... ({ex.Message})");
+
+            // Ждем 5 секунд перед следующей попыткой, чтобы не спамить впустую
+            await Task.Delay(5000);
+        }
     }
 });
 
