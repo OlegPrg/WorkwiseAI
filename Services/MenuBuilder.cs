@@ -26,8 +26,8 @@ public static class MenuBuilder
             // 3 ряд: Настройка уведомлений
             new[] { InlineKeyboardButton.WithCallbackData(alertBtnText, "toggle_alerts") },
             
-            // 4 ряд: Статистика 
-            new[] { InlineKeyboardButton.WithCallbackData("📊 Статистика вакансий", "stats_view") },
+            // 4 ряд: Реферальная система (Перенесли сюда)
+            new[] { InlineKeyboardButton.WithCallbackData("🎁 Пригласить друга (Premium)", "premium_invite") },
 
             // 5 ряд: Выход
             new[] { InlineKeyboardButton.WithCallbackData("✅ Закрыть настройки", "menu_close") }
@@ -119,4 +119,71 @@ public static class MenuBuilder
         keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("🔙 Назад к разделам", "settings_categories") });
         return new InlineKeyboardMarkup(keyboard);
     }
+
+
+
+
+
+    // 1-й уровень статистики: Категории (В ДВА СТОЛБЦА)
+    public static InlineKeyboardMarkup BuildStatsCategories(IEnumerable<StatItem> stats)
+    {
+        var keyboard = new List<InlineKeyboardButton[]>();
+        var grouped = stats.GroupBy(x => new { x.CategoryId, x.CategoryName }).ToList();
+
+        for (int i = 0; i < grouped.Count; i += 2)
+        {
+            var row = new List<InlineKeyboardButton>();
+
+            int totalCat1 = grouped[i].Sum(x => x.Count);
+            row.Add(InlineKeyboardButton.WithCallbackData($"📂 {grouped[i].Key.CategoryName} ({totalCat1})", $"statcat_{grouped[i].Key.CategoryId}"));
+
+            if (i + 1 < grouped.Count)
+            {
+                int totalCat2 = grouped[i + 1].Sum(x => x.Count);
+                row.Add(InlineKeyboardButton.WithCallbackData($"📂 {grouped[i + 1].Key.CategoryName} ({totalCat2})", $"statcat_{grouped[i + 1].Key.CategoryId}"));
+            }
+
+            keyboard.Add(row.ToArray());
+        }
+
+        // ИСПРАВЛЕННАЯ КНОПКА: Теперь она просто закрывает меню каталога
+        keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("❌ Закрыть каталог", "menu_close") });
+
+        return new InlineKeyboardMarkup(keyboard);
+    }
+    public static InlineKeyboardMarkup BuildStatsProfessions(IEnumerable<StatItem> stats, int categoryId)
+{
+    var keyboard = new List<InlineKeyboardButton[]>();
+    var profs = stats.Where(x => x.CategoryId == categoryId).ToList();
+
+    foreach (var p in profs)
+    {
+        keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData($"├ {p.ProfessionName} ({p.Count})", $"showprof_{p.ProfessionId}_0") });
+    }
+
+        // Возвращает на шаг назад — к списку разделов каталога
+        keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("🔙 К разделам каталога", "stats_view") });
+        return new InlineKeyboardMarkup(keyboard);
+}
+
+
+
+// 2-й уровень статистики: Профессии внутри категории
+public static InlineKeyboardMarkup BuildStatsProfessions(IEnumerable<dynamic> stats, int categoryId)
+    {
+        var keyboard = new List<InlineKeyboardButton[]>();
+        var profs = stats.Where(x => x.CategoryId == categoryId).ToList();
+
+        foreach (var p in profs)
+        {
+            // Кнопка: ├ Разнорабочий на завод (250)
+            keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData($"├ {p.ProfessionName} ({p.Count})", $"showprof_{p.ProfessionId}_0") });
+        }
+        // Возвращает на шаг назад — к списку разделов каталога
+        keyboard.Add(new[] { InlineKeyboardButton.WithCallbackData("🔙 К разделам каталога", "stats_view") });
+        return new InlineKeyboardMarkup(keyboard);
+    }
+
+
+
 }

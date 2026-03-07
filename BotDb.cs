@@ -389,26 +389,7 @@ public class BotDb
         return (filtered, global, days);
     }
 
-    public async Task<List<(string CategoryName, string ProfessionName, int Count)>> GetGroupedStatisticsAsync()
-    {
-        using var conn = new NpgsqlConnection(_connectionString);
-        await conn.OpenAsync();
-
-        var sql = @"
-        SELECT 
-            c.""Name"" AS CategoryName, 
-            p.""Name"" AS ProfessionName, 
-            COUNT(v.""Id"") AS Count
-        FROM ""JobCategories"" c
-        JOIN ""Professions"" p ON p.""CategoryId"" = c.""Id""
-        JOIN ""Vacancies"" v ON v.""ProfessionId"" = p.""Id""
-        WHERE v.""AiStatus"" = 1
-        GROUP BY c.""Name"", p.""Id"", p.""Name""
-        ORDER BY c.""Name"" ASC, Count DESC";
-
-        var result = await conn.QueryAsync<(string CategoryName, string ProfessionName, int Count)>(sql);
-        return result.ToList();
-    }
+  
 
     public async Task ToggleAlertsAsync(long chatId, bool isEnabled)
     {
@@ -612,6 +593,56 @@ public async Task<string?> GetBroadcastMessageAsync(int messageId)
     const string sql = @"SELECT ""MessageText"" FROM ""BroadcastMessages"" WHERE ""Id"" = @Id;";
     return await connection.QueryFirstOrDefaultAsync<string>(sql, new { Id = messageId });
 }
+
+    public async Task<List<StatItem>> GetGroupedStatisticsAsync()
+    {
+        using var connection = new Npgsql.NpgsqlConnection(_connectionString);
+        var sinceDate = DateTime.UtcNow.AddDays(-7); // Ограничение в 7 дней
+
+        var sql = @"
+        SELECT 
+            c.""Id"" AS ""CategoryId"", 
+            c.""Name"" AS ""CategoryName"", 
+            p.""Id"" AS ""ProfessionId"", 
+            p.""Name"" AS ""ProfessionName"", 
+            CAST(COUNT(v.""Id"") AS INT) AS ""Count""
+        FROM ""Vacancies"" v
+        JOIN ""Professions"" p ON v.""ProfessionId"" = p.""Id""
+        JOIN ""JobCategories"" c ON p.""CategoryId"" = c.""Id""
+        WHERE v.""CreatedAt"" >= @SinceDate
+        GROUP BY c.""Id"", c.""Name"", p.""Id"", p.""Name""
+        ORDER BY c.""Name"", ""Count"" DESC;";
+
+        var result = await Dapper.SqlMapper.QueryAsync<StatItem>(connection, sql, new { SinceDate = sinceDate });
+        return result.ToList();
+    }
+
+    public async Task<(List<Vacancy> vacancies, int total)> GetVacanciesByProfessionAsync(int professionId, int limit, int offset)
+    {
+        using var connection = new Npgsql.NpgsqlConnection(_connectionString);
+        var sinceDate = DateTime.UtcNow.AddDays(-7); // Ограничение в 7 дней
+
+        // Считаем количество свежих вакансий для пагинации
+        var countSql = @"
+        SELECT COUNT(*) 
+        FROM ""Vacancies"" 
+        WHERE ""ProfessionId"" = @ProfessionId AND ""CreatedAt"" >= @SinceDate;";
+
+        var total = await Dapper.SqlMapper.ExecuteScalarAsync<int>(connection, countSql, new { ProfessionId = professionId, SinceDate = sinceDate });
+
+        // Достаем сами вакансии
+        var sql = @"
+        SELECT v.*, c.""NameRu"" as ""CityName""
+        FROM ""Vacancies"" v
+        LEFT JOIN ""DictCities"" c ON v.""CityId"" = c.""Id""
+        WHERE v.""ProfessionId"" = @ProfessionId AND v.""CreatedAt"" >= @SinceDate
+        ORDER BY v.""CreatedAt"" DESC
+        LIMIT @Limit OFFSET @Offset;";
+
+        var items = await Dapper.SqlMapper.QueryAsync<Vacancy>(connection, sql, new { ProfessionId = professionId, SinceDate = sinceDate, Limit = limit, Offset = offset });
+
+        return (items.ToList(), total);
+    }
 
 
 }

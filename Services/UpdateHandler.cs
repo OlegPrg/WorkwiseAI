@@ -194,18 +194,24 @@ public class UpdateHandler
 
         switch (text)
         {
-            case "🔍 Найти работу":
+            case "🎯 Мои вакансии":
+            case "🔍 Найти работу": // Оставляем на случай, если у кого-то из старых юзеров залипла старая кнопка
                 await SendJobsBatch(chatId, 0);
+                break;
+
+            case "🗂 Каталог вакансий":
+                var stats = await _db.GetGroupedStatisticsAsync();
+                if (!stats.Any())
+                {
+                    await _botClient.SendMessage(chatId, "Вакансий пока нет.", parseMode: ParseMode.Html);
+                    return;
+                }
+
+                await _botClient.SendMessage(chatId, "<b>🗂 Живой каталог: Выберите раздел</b>", parseMode: ParseMode.Html, replyMarkup: MenuBuilder.BuildStatsCategories(stats));
                 break;
 
             case "⚙️ Настройки фильтра":
                 await _botClient.SendMessage(chatId, "⚙️ <b>Настройки поиска</b>\nВыберите, что хотите настроить:", parseMode: ParseMode.Html, replyMarkup: MenuBuilder.BuildSettingsHub(user));
-                break;
-
-            case "🎁 Пригласить друга":
-                var botMe = await _botClient.GetMe();
-                string link = $"https://t.me/{botMe.Username}?start={user.RefCode}";
-                await _botClient.SendMessage(chatId, $"🎁 <b>Пригласи друга и получи Premium!</b>\n\nТвоя персональная ссылка:\n<code>{link}</code>", parseMode: ParseMode.Html);
                 break;
 
             case "📩 Написать админу":
@@ -286,9 +292,40 @@ public class UpdateHandler
                 await SendJobsBatch(chatId, int.Parse(s.Replace("more_jobs_", "")));
                 break;
 
+
             case "stats_view":
-                await HandleStatsView(chatId, messageId, query.Id);
+                var stats = await _db.GetGroupedStatisticsAsync();
+                if (!stats.Any())
+                {
+                    await _botClient.AnswerCallbackQuery(query.Id, "Вакансий пока нет", showAlert: true);
+                    return;
+                }
+                await _botClient.EditMessageText(chatId, messageId, "<b>📊 Живой каталог: Выберите раздел</b>", parseMode: ParseMode.Html, replyMarkup: MenuBuilder.BuildStatsCategories(stats));
                 break;
+
+            case string s when s.StartsWith("statcat_"):
+                int sCatId = int.Parse(s.Replace("statcat_", ""));
+                var allStats = await _db.GetGroupedStatisticsAsync();
+                var catName = allStats.FirstOrDefault(x => x.CategoryId == sCatId)?.CategoryName ?? "Специализации";
+
+                await _botClient.EditMessageText(chatId, messageId, $"📂 <b>{catName}</b>\nНажмите на профессию, чтобы посмотреть вакансии:", parseMode: ParseMode.Html, replyMarkup: MenuBuilder.BuildStatsProfessions(allStats, sCatId));
+                break;
+
+            case string s when s.StartsWith("showprof_"):
+                var p = s.Replace("showprof_", "").Split('_');
+                await SendProfessionJobsBatch(chatId, int.Parse(p[0]), int.Parse(p[1]), query.Id);
+                break;
+
+            case "premium_invite":
+                var (invUser, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
+                var botMe = await _botClient.GetMe();
+                string link = $"https://t.me/{botMe.Username}?start={invUser.RefCode}";
+
+                // Отправляем новым сообщением, чтобы не стирать само меню настроек
+                await _botClient.SendMessage(chatId, $"🎁 <b>Пригласи друга и получи Premium!</b>\n\nОтправь эту ссылку другу. Как только он запустит бота, у тебя активируется Premium-рассылка свежих вакансий!\n\nТвоя персональная ссылка:\n<code>{link}</code>", parseMode: ParseMode.Html);
+                await _botClient.AnswerCallbackQuery(query.Id);
+                break;
+
 
             case "toggle_alerts":
                 await HandleToggleAlerts(chatId, messageId, query.Id);
@@ -334,30 +371,6 @@ public class UpdateHandler
         }
     }
 
-    private async Task HandleStatsView(long chatId, int messageId, string queryId)
-    {
-        var stats = await _db.GetGroupedStatisticsAsync();
-        if (!stats.Any())
-        {
-            await _botClient.AnswerCallbackQuery(queryId, "Вакансий пока нет", showAlert: true);
-            return;
-        }
-
-        var sb = new System.Text.StringBuilder("<b>📊 Вакансии по разделам:</b>\n");
-        string currentCat = "";
-        foreach (var item in stats)
-        {
-            if (currentCat != item.CategoryName)
-            {
-                currentCat = item.CategoryName;
-                sb.AppendLine($"\n📂 <b>{currentCat.ToUpper()}</b>");
-            }
-            sb.AppendLine($"  ├ {item.ProfessionName}: <b>{item.Count}</b>");
-        }
-
-        var (sUser, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
-        await _botClient.EditMessageText(chatId, messageId, sb.ToString(), parseMode: ParseMode.Html, replyMarkup: MenuBuilder.BuildSettingsHub(sUser));
-    }
 
     private async Task HandleToggleAlerts(long chatId, int messageId, string queryId)
     {
@@ -377,13 +390,53 @@ public class UpdateHandler
     }
 
     private ReplyKeyboardMarkup GetMainMenu() => new(new[]
-    {
-        new KeyboardButton[] { "🔍 Найти работу", "⚙️ Настройки фильтра" },
-        new KeyboardButton[] { "🎁 Пригласить друга", "📩 Написать админу" }
+     {
+        new KeyboardButton[] { "🎯 Мои вакансии", "🗂 Каталог вакансий" },
+        new KeyboardButton[] { "⚙️ Настройки фильтра", "📩 Написать админу" }
     })
     { ResizeKeyboard = true };
 
 
+    private async Task SendProfessionJobsBatch(long chatId, int profId, int offset, string queryId)
+    {
+        const int pageSize = 5;
+        var (vacancies, total) = await _db.GetVacanciesByProfessionAsync(profId, pageSize, offset);
 
- 
+        if (total == 0)
+        {
+            await _botClient.AnswerCallbackQuery(queryId, "Вакансии по этой профессии больше не найдены.", showAlert: true);
+            return;
+        }
+
+        if (offset == 0)
+        {
+            await _botClient.SendMessage(chatId, $"🔍 Найдено вакансий: <b>{total}</b>", parseMode: ParseMode.Html);
+            await _botClient.AnswerCallbackQuery(queryId); // Убираем часики загрузки с кнопки
+        }
+
+        foreach (var v in vacancies)
+        {
+            string raw = v.PhoneNumber?.Trim().Replace(" ", "").Replace("-", "").Replace("+", "") ?? "";
+            string displayPhone = string.IsNullOrWhiteSpace(raw) ? "" : (raw.StartsWith("0") ? "+972" + raw.Substring(1) : "+" + raw);
+            string waNumber = raw.StartsWith("0") ? "972" + raw.Substring(1) : raw;
+
+            var msg = $"<b>📌 {v.Title}</b>\n💰 ЗП: {v.SalaryPerHour} {v.Currency}/час\n📍 Город: {v.CityName ?? "Не указан"}\n🕒 График: {v.Schedule ?? "-"}\n📅 Дата: {(v.CreatedAt.HasValue ? v.CreatedAt.Value.ToString("dd.MM.yyyy") : DateTime.Now.ToString("dd.MM.yyyy"))}\n📞 {displayPhone}\n\n{v.CleanText?.Replace("<", "&lt;").Replace(">", "&gt;")}";
+
+            var row = new List<InlineKeyboardButton>();
+            if (!string.IsNullOrWhiteSpace(waNumber)) row.Add(InlineKeyboardButton.WithUrl("💬 WhatsApp", $"https://wa.me/{waNumber}"));
+            if (!string.IsNullOrWhiteSpace(v.PostUrl)) row.Add(InlineKeyboardButton.WithUrl("🔵 Facebook", v.PostUrl));
+
+            await _botClient.SendMessage(chatId, msg, parseMode: ParseMode.Html, replyMarkup: new InlineKeyboardMarkup(row.ToArray()));
+        }
+
+        if (offset + vacancies.Count < total)
+        {
+            await _botClient.SendMessage(chatId, "👇 Листать дальше:", replyMarkup: new InlineKeyboardMarkup(new[] { InlineKeyboardButton.WithCallbackData("➕ Показать еще 5", $"showprof_{profId}_{offset + pageSize}") }));
+        }
+        else if (offset > 0)
+        {
+            await _botClient.AnswerCallbackQuery(queryId);
+        }
+    }
+
 }
