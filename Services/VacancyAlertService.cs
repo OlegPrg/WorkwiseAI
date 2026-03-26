@@ -24,23 +24,19 @@ public class VacancyAlertService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         _logger.LogInformation("⏳ Сервис обработки очереди Premium-рассылок запущен!");
-     //  return;
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                // 1. Берем вакансии из очереди
                 var pendingItems = await _db.GetPendingAlertsAsync();
 
                 if (pendingItems.Any())
                 {
                     foreach (var item in pendingItems)
                     {
-                        // 2. Ищем, кому подходит
                         var targetUserIds = await _db.GetMatchingUsersForVacancyAsync(item.CityId, item.ProfessionId);
 
-                        // 3. Если есть кому слать - получаем саму вакансию
                         if (targetUserIds.Any())
                         {
                             var v = await _db.GetVacancyByIdAsync(item.VacancyId);
@@ -50,20 +46,31 @@ public class VacancyAlertService : BackgroundService
                             }
                         }
 
-                        // 4. Удаляем из очереди в любом случае (даже если никому не подошла)
                         await _db.RemoveFromAlertQueueAsync(item.QueueId);
                     }
                 }
                 else
                 {
-                    // Если очередь пуста, спим 15 секунд и проверяем снова
                     await Task.Delay(TimeSpan.FromSeconds(15), stoppingToken);
                 }
+            }
+            catch (TaskCanceledException)
+            {
+                // Приложение штатно останавливается. Выходим из цикла.
+                break;
             }
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Ошибка при чтении очереди вакансий.");
-                await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken); // При ошибке спим чуть дольше
+
+                try
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+                }
+                catch (TaskCanceledException)
+                {
+                    break;
+                }
             }
         }
     }
@@ -79,23 +86,32 @@ public class VacancyAlertService : BackgroundService
             ? $"{v.SalaryPerHour} ILS/час" : "Не указана";
         string dateStr = v.CreatedAt.HasValue ? v.CreatedAt.Value.ToString("dd.MM.yyyy") : DateTime.Now.ToString("dd.MM.yyyy");
 
+        // Только шапка
         string messageText = $"⚡️ <b>Свежая вакансия по вашему радару!</b>\n\n" +
                              $"<b>📌 {v.Title ?? "Вакансия"}</b>\n" +
                              $"💰 ЗП: {salaryText}\n" +
                              $"📍 Город: {v.CityName ?? "Не указан"}\n" +
                              $"🕒 График: {v.Schedule ?? "-"}\n" +
                              $"📅 Дата: {dateStr}\n" +
-                             $"📞 {displayPhone}\n\n" +
-                             $"{v.CleanText?.Replace("<", "&lt;").Replace(">", "&gt;")}";
+                             $"📞 {displayPhone}";
 
-        var row = new List<InlineKeyboardButton>();
+        var rowLinks = new List<InlineKeyboardButton>();
         if (!string.IsNullOrWhiteSpace(waNumber))
-            row.Add(InlineKeyboardButton.WithUrl("💬 WhatsApp", $"https://wa.me/{waNumber}"));
+            rowLinks.Add(InlineKeyboardButton.WithUrl("💬 WhatsApp", $"https://wa.me/{waNumber}"));
 
         if (!string.IsNullOrWhiteSpace(v.PostUrl))
-            row.Add(InlineKeyboardButton.WithUrl("🔵 Facebook", v.PostUrl));
+            rowLinks.Add(InlineKeyboardButton.WithUrl("🔵 Facebook", v.PostUrl));
 
-        var markup = new InlineKeyboardMarkup(row.ToArray());
+        var rowToggle = new List<InlineKeyboardButton>
+        {
+            InlineKeyboardButton.WithCallbackData("🔽 Показать описание", $"exp_vac_{v.Id}")
+        };
+
+        var keyboard = new List<InlineKeyboardButton[]>();
+        if (rowLinks.Any()) keyboard.Add(rowLinks.ToArray());
+        keyboard.Add(rowToggle.ToArray());
+
+        var markup = new InlineKeyboardMarkup(keyboard);
         int sentCount = 0;
 
         foreach (var chatId in targetUserIds)
@@ -103,9 +119,25 @@ public class VacancyAlertService : BackgroundService
             try
             {
                 await _botClient.SendMessage(chatId, messageText, ParseMode.Html, replyMarkup: markup, cancellationToken: stoppingToken);
-                await _db.MarkVacancyAsSentAsync(chatId, v.Id);
+
+                bool limitReached = await _db.MarkVacancyAsSentAsync(chatId, v.Id);
                 sentCount++;
-                await Task.Delay(100, stoppingToken); // Анти-спам задержка
+
+                if (limitReached)
+                {
+                    var (user, _) = await _db.GetOrCreateUserAsync(chatId, "User", null, null, null);
+                    var botMe = await _botClient.GetMe();
+                    string link = $"https://t.me/{botMe.Username}?start={user.RefCode}";
+
+                    string limitMsg = "🛑 <b>Лимит бесплатных уведомлений исчерпан! (5/5)</b>\n\n" +
+                                      "Чтобы продолжить получать уведомления о новых вакансиях <b>мгновенно и безлимитно</b>, пригласите друга по вашей ссылке:\n\n" +
+                                      $"<code>{link}</code>\n\n" +
+                                      "Как только друг запустит бота, ваш <b>Premium</b> активируется навсегда! 🎁";
+
+                    await _botClient.SendMessage(chatId, limitMsg, ParseMode.Html, cancellationToken: stoppingToken);
+                }
+
+                await Task.Delay(100, stoppingToken);
             }
             catch (Exception ex)
             {

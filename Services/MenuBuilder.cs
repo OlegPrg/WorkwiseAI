@@ -9,7 +9,7 @@ public static class MenuBuilder
     // Передаем юзера, чтобы знать статус его уведомлений
     public static InlineKeyboardMarkup BuildSettingsHub(TelegramUser user)
     {
-        string alertBtnText = user.IsAlertsEnabled ? "⚡️ Свежие вакансии: ВКЛ" : "⚡️ Свежие вакансии: ВЫКЛ";
+        string alertBtnText = user.IsAlertsEnabled ? "🔔 Уведомлять о новых: ВКЛ" : "🔕 Уведомлять о новых: ВЫКЛ";
 
         return new InlineKeyboardMarkup(new[]
         {

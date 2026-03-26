@@ -478,6 +478,7 @@ public class BotDb
     }
 
     // 1. Ищем ChatId юзеров, которым подходит конкретная вакансия
+
     public async Task<List<long>> GetMatchingUsersForVacancyAsync(int cityId, int profId)
     {
         using var conn = new NpgsqlConnection(_connectionString);
@@ -486,14 +487,19 @@ public class BotDb
         var sql = @"
         SELECT u.""ChatId""
         FROM ""TelegramUsers"" u
-        WHERE u.""HasPremiumAlerts"" = true 
-          AND u.""IsAlertsEnabled"" = true
+        WHERE u.""IsAlertsEnabled"" = true
+          
+          -- НОВАЯ ЛОГИКА: Юзер либо имеет Premium, либо получил меньше 5 уведомлений
+          AND (
+              u.""HasPremiumAlerts"" = true 
+              OR (SELECT COUNT(*) FROM ""UserVacancyNotifications"" uvn WHERE uvn.""ChatId"" = u.""ChatId"") < 5
+          )
           
           -- Фильтр по городу
           AND (
-              @CityId = 1 -- Если сама вакансия ""Весь Израиль"", она подходит всем
-              OR NOT EXISTS (SELECT 1 FROM ""UserSearchCities"" usc WHERE usc.""ChatId"" = u.""ChatId"") -- Если у юзера не выбраны города
-              OR EXISTS (SELECT 1 FROM ""UserSearchCities"" usc WHERE usc.""ChatId"" = u.""ChatId"" AND usc.""CityId"" IN (@CityId, 1)) -- Если юзер выбрал этот город ИЛИ ""Весь Израиль""
+              @CityId = 1 
+              OR NOT EXISTS (SELECT 1 FROM ""UserSearchCities"" usc WHERE usc.""ChatId"" = u.""ChatId"") 
+              OR EXISTS (SELECT 1 FROM ""UserSearchCities"" usc WHERE usc.""ChatId"" = u.""ChatId"" AND usc.""CityId"" IN (@CityId, 1))
           )
           
           -- Фильтр по профессии (учитываем, что колонка называется UserId)
@@ -506,16 +512,31 @@ public class BotDb
     }
 
 
-
     // 2. Записываем в журнал, что мы уже отправили эту вакансию этому юзеру
-    public async Task MarkVacancyAsSentAsync(long chatId, int vacancyId)
+    // 2. Записываем в журнал, что мы уже отправили эту вакансию этому юзеру, 
+    // и возвращаем true, если это было 5-е (последнее бесплатное) уведомление.
+    public async Task<bool> MarkVacancyAsSentAsync(long chatId, int vacancyId)
     {
         using var conn = new NpgsqlConnection(_connectionString);
         await conn.OpenAsync();
 
+        // 1. Записываем факт отправки
         await conn.ExecuteAsync(
             "INSERT INTO \"UserVacancyNotifications\" (\"ChatId\", \"VacancyId\") VALUES (@ChatId, @VacancyId) ON CONFLICT DO NOTHING",
             new { ChatId = chatId, VacancyId = vacancyId });
+
+        // 2. Проверяем: если у юзера НЕТ премиума и количество записей стало ровно 5
+        var sql = @"
+            SELECT 
+                CASE 
+                    WHEN u.""HasPremiumAlerts"" = false AND (SELECT COUNT(*) FROM ""UserVacancyNotifications"" WHERE ""ChatId"" = @ChatId) = 5 
+                    THEN true 
+                    ELSE false 
+                END
+            FROM ""TelegramUsers"" u
+            WHERE u.""ChatId"" = @ChatId";
+
+        return await conn.ExecuteScalarAsync<bool>(sql, new { ChatId = chatId });
     }
 
     public class DailyStatDto
