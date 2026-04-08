@@ -61,31 +61,45 @@ public class BotDb
 
             // 2. ЮЗЕР НОВЫЙ. Проверяем реф-код
             long? inviterChatIdToNotify = null;
+            string? trafficSource = null;
 
             if (!string.IsNullOrEmpty(inviterRefCode))
             {
-                long? inviterChatId = await conn.QuerySingleOrDefaultAsync<long?>(
-                    "SELECT \"ChatId\" FROM \"TelegramUsers\" WHERE \"RefCode\" = @RefCode",
-                    new { RefCode = inviterRefCode });
 
-                if (inviterChatId.HasValue)
+
+                // ПРОВЕРКА НА ТРАФИК (префикс tg)
+                if (inviterRefCode.StartsWith("tg", StringComparison.OrdinalIgnoreCase))
                 {
-                    // Начисляем Premium владельцу кода
-                    await conn.ExecuteAsync(@"
-                UPDATE ""TelegramUsers"" 
-                SET ""HasPremiumAlerts"" = true 
-                WHERE ""ChatId"" = @InviterChatId",
-                        new { InviterChatId = inviterChatId.Value });
-
-                    _logger.LogInformation($"🎁 Владелец кода {inviterRefCode} (ChatId: {inviterChatId}) получил Premium за приглашение {userDisplay}!");
-
-                    // Запоминаем, кого нужно уведомить
-                    inviterChatIdToNotify = inviterChatId.Value;
+                    trafficSource = inviterRefCode;
+                    inviterRefCode = null; // Это не реф-код, обнуляем для InvitedByRefCode
+                    _logger.LogInformation($"📈 Новый юзер {userDisplay} пришел по рекламе: {trafficSource}");
                 }
                 else
                 {
-                    _logger.LogWarning($"⚠️ Юзер {userDisplay} пришел по несуществующему коду: {inviterRefCode}");
-                    inviterRefCode = null;
+
+                    long? inviterChatId = await conn.QuerySingleOrDefaultAsync<long?>(
+                    "SELECT \"ChatId\" FROM \"TelegramUsers\" WHERE \"RefCode\" = @RefCode",
+                    new { RefCode = inviterRefCode });
+
+                    if (inviterChatId.HasValue)
+                    {
+                        // Начисляем Premium владельцу кода
+                        await conn.ExecuteAsync(@"
+                UPDATE ""TelegramUsers"" 
+                SET ""HasPremiumAlerts"" = true 
+                WHERE ""ChatId"" = @InviterChatId",
+                            new { InviterChatId = inviterChatId.Value });
+
+                        _logger.LogInformation($"🎁 Владелец кода {inviterRefCode} (ChatId: {inviterChatId}) получил Premium за приглашение {userDisplay}!");
+
+                        // Запоминаем, кого нужно уведомить
+                        inviterChatIdToNotify = inviterChatId.Value;
+                    }
+                    else
+                    {
+                        _logger.LogWarning($"⚠️ Юзер {userDisplay} пришел по несуществующему коду: {inviterRefCode}");
+                        inviterRefCode = null;
+                    }
                 }
             }
 
@@ -93,10 +107,10 @@ public class BotDb
             string newRefCode = GenerateRefCode();
 
             var insertSql = @"
-        INSERT INTO ""TelegramUsers"" 
-        (""ChatId"", ""FirstName"", ""LastName"", ""Username"", ""RefCode"", ""InvitedByRefCode"", ""HasPremiumAlerts"", ""SearchDepthDays"", ""IsAlertsEnabled"")
-        VALUES 
-        (@ChatId, @FirstName, @LastName, @Username, @RefCode, @InvitedByRefCode, @HasPremiumAlerts, 7, false)";
+              INSERT INTO ""TelegramUsers"" 
+              (""ChatId"", ""FirstName"", ""LastName"", ""Username"", ""RefCode"", ""InvitedByRefCode"", ""TrafficSource"", ""HasPremiumAlerts"", ""SearchDepthDays"", ""IsAlertsEnabled"")
+              VALUES 
+              (@ChatId, @FirstName, @LastName, @Username, @RefCode, @InvitedByRefCode, @TrafficSource, @HasPremiumAlerts, 7, false)";
 
             await conn.ExecuteAsync(insertSql, new
             {
@@ -106,10 +120,9 @@ public class BotDb
                 Username = username,
                 RefCode = newRefCode,
                 InvitedByRefCode = inviterRefCode,
+                TrafficSource = trafficSource,
                 HasPremiumAlerts = false
             });
-
-            _logger.LogInformation($"✅ Зарегистрирован новый юзер: {userDisplay}");
 
             await ToggleUserCityAsync(chatId, 1);
             await ToggleUserProfessionAsync(chatId, 86);
@@ -126,7 +139,6 @@ public class BotDb
                 SearchDepthDays = 7,
                 IsAlertsEnabled = false
             };
-
             return (newUser, inviterChatIdToNotify);
         }
         catch (PostgresException pgEx)
