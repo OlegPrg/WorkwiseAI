@@ -1,4 +1,5 @@
 ﻿using Telegram.Bot;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using Telegram.Bot.Types.ReplyMarkups;
@@ -91,7 +92,15 @@ public class UpdateHandler
 
             case "menu_close":
                 await _botClient.DeleteMessage(chatId, messageId);
-                await _botClient.SendMessage(chatId, "✅ Настройки сохранены!");
+
+                _logger.LogInformation($"[ACTION] User {chatId} closed settings and triggered auto-search.");
+
+                await _botClient.SendMessage(
+                    chatId,
+                    "✅ <b>Отлично! Твой радар настроен.</b>\n\nВот самые свежие предложения для тебя:",
+                    parseMode: ParseMode.Html);
+
+                await SendJobsBatch(chatId, 0);
                 break;
 
             case string s when s.StartsWith("city_"):
@@ -153,14 +162,43 @@ public class UpdateHandler
 
             case string s when s.StartsWith("exp_vac_"):
                 await HandleToggleVacancyDescription(chatId, messageId, int.Parse(s.Replace("exp_vac_", "")), true, query.Id);
-                break;
+                return;
 
             case string s when s.StartsWith("col_vac_"):
                 await HandleToggleVacancyDescription(chatId, messageId, int.Parse(s.Replace("col_vac_", "")), false, query.Id);
-                break;
+                return;
+
+            case string s when s.StartsWith("save_vac_"):
+                await HandleSaveVacancy(chatId, int.Parse(s.Replace("save_vac_", "")), query.Id);
+                return;
+
+            case string s when s.StartsWith("saved_more_"):
+                await SendSavedVacancies(chatId, int.Parse(s.Replace("saved_more_", "")));
+                await _botClient.AnswerCallbackQuery(query.Id);
+                return;
         }
 
         await _botClient.AnswerCallbackQuery(query.Id);
+    }
+
+    private async Task<bool> TrySendMessageAsync(
+        long chatId,
+        string text,
+        ParseMode parseMode = default,
+        ReplyMarkup? replyMarkup = null,
+        CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await _botClient.SendMessage(chatId, text, parseMode: parseMode, replyMarkup: replyMarkup, cancellationToken: cancellationToken);
+            return true;
+        }
+        catch (ApiRequestException apiEx) when (apiEx.ErrorCode == 403)
+        {
+            _logger.LogWarning($"Юзер {chatId} заблокировал бота. Отключаем уведомления.");
+            await _db.HandleUserBlockingAsync(chatId);
+            return false;
+        }
     }
 
     private async Task SendJobsBatch(long chatId, int offset)
@@ -171,10 +209,11 @@ public class UpdateHandler
             var stats = await _db.GetStatsAsync(chatId);
             if (stats.filtered == 0)
             {
-                await _botClient.SendMessage(chatId, $"🔍 По вашим фильтрам ничего не нашли за {stats.days} дн.\n<i>(Всего в базе: {stats.global} шт.)</i>", parseMode: ParseMode.Html);
+                await TrySendMessageAsync(chatId, $"🔍 По вашим фильтрам ничего не нашли за {stats.days} дн.\n<i>(Всего в базе: {stats.global} шт.)</i>", ParseMode.Html);
                 return;
             }
-            await _botClient.SendMessage(chatId, $"📊 Найдено: <b>{stats.filtered}</b> / {stats.global} вакансий за {stats.days} дн.", parseMode: ParseMode.Html);
+            if (!await TrySendMessageAsync(chatId, $"📊 Найдено: <b>{stats.filtered}</b> / {stats.global} вакансий за {stats.days} дн.", ParseMode.Html))
+                return;
         }
 
         var (vacancies, _) = await _db.GetUserVacanciesAsync(chatId, pageSize, offset);
@@ -196,21 +235,26 @@ public class UpdateHandler
             if (!string.IsNullOrWhiteSpace(waNumber)) rowLinks.Add(InlineKeyboardButton.WithUrl("💬 WhatsApp", $"https://wa.me/{waNumber}"));
             if (!string.IsNullOrWhiteSpace(v.PostUrl)) rowLinks.Add(InlineKeyboardButton.WithUrl("🔵 Facebook", v.PostUrl));
 
+            bool isSaved = await _db.IsVacancySavedAsync(chatId, v.Id);
+            string saveButtonText = isSaved ? "💾 Сохранено" : "⭐ Сохранить";
+
             var rowToggle = new List<InlineKeyboardButton>
             {
-                InlineKeyboardButton.WithCallbackData("🔽 Показать описание", $"exp_vac_{v.Id}")
+                InlineKeyboardButton.WithCallbackData("🔽 Показать описание", $"exp_vac_{v.Id}"),
+                InlineKeyboardButton.WithCallbackData(saveButtonText, $"save_vac_{v.Id}")
             };
 
             var keyboard = new List<InlineKeyboardButton[]>();
             if (rowLinks.Any()) keyboard.Add(rowLinks.ToArray());
             keyboard.Add(rowToggle.ToArray());
 
-            await _botClient.SendMessage(chatId, msg, parseMode: ParseMode.Html, replyMarkup: new InlineKeyboardMarkup(keyboard));
+            if (!await TrySendMessageAsync(chatId, msg, ParseMode.Html, new InlineKeyboardMarkup(keyboard)))
+                return;
         }
 
         if (vacancies.Count == pageSize)
         {
-            await _botClient.SendMessage(chatId, "👇 Листать дальше:", replyMarkup: new InlineKeyboardMarkup(InlineKeyboardButton.WithCallbackData("➕ Показать еще 5", $"more_jobs_{offset + pageSize}")));
+            await TrySendMessageAsync(chatId, "👇 Листать дальше:", replyMarkup: new InlineKeyboardMarkup(InlineKeyboardButton.WithCallbackData("➕ Показать еще 5", $"more_jobs_{offset + pageSize}")));
         }
     }
 
@@ -239,7 +283,8 @@ public class UpdateHandler
     private ReplyKeyboardMarkup GetMainMenu() => new(new[]
     {
         new KeyboardButton[] { "🔍 Найти работу", "📂 Каталог" },
-        new KeyboardButton[] { "⚙️Фильтры", "🆘 Помощь", "📤Поделиться" }
+        new KeyboardButton[] { "💾 Мои избранные", "⚙️Фильтры" },
+        new KeyboardButton[] { "🆘 Помощь", "📤Поделиться" }
     })
     { ResizeKeyboard = true };
 
@@ -314,7 +359,12 @@ public class UpdateHandler
                                 {
                                     await _botClient.SendMessage(userId, msgText, ParseMode.Html, replyMarkup: markup);
                                     sentCount++;
-                                    await Task.Delay(100); // 10 сообщений в секунду - безопасно для Telegram
+                                    await Task.Delay(100);
+                                }
+                                catch (ApiRequestException apiEx) when (apiEx.ErrorCode == 403)
+                                {
+                                    _logger.LogWarning($"Юзер {userId} заблокировал бота. Отключаем уведомления.");
+                                    await _db.HandleUserBlockingAsync(userId);
                                 }
                                 catch (Exception ex)
                                 {
@@ -363,7 +413,7 @@ public class UpdateHandler
         if (_userStates.TryGetValue(chatId, out var state) && state == "waiting_for_admin")
         {
             // Учитываем новые кнопки для выхода из режима ожидания
-            if (text == "❌ Отменить" || text.StartsWith("/start") || text == "🔍 Найти работу" || text == "📂 Каталог" || text == "⚙️Фильтры" || text == "🆘 Помощь" || text == "📤Поделиться")
+            if (text == "❌ Отменить" || text.StartsWith("/start") || text == "🔍 Найти работу" || text == "📂 Каталог" || text == "💾 Мои избранные" || text == "⚙️Фильтры" || text == "🆘 Помощь" || text == "📤Поделиться")
             {
                 _userStates.Remove(chatId);
             }
@@ -384,17 +434,34 @@ public class UpdateHandler
         // --- 4. Команды меню ---
         if (text.StartsWith("/start"))
         {
-            await _botClient.SendMessage(chatId, $"Привет, {user.FirstName}! 👋\n\nЯ — <b>WorkWiseAI</b>. Помогу найти работу в Израиле.", parseMode: ParseMode.Html, replyMarkup: GetMainMenu());
+            _logger.LogInformation($"[ACTION] User {chatId} started bot. Ref: {inviterCode}");
+
+            await _botClient.SendMessage(
+                chatId,
+                $"Привет, {user.FirstName}! 👋\n\nЯ круглосуточно собираю свежие вакансии со всего Израиля. Больше не нужно листать десятки групп.",
+                parseMode: ParseMode.Html,
+                replyMarkup: GetMainMenu());
+
+            await Task.Delay(500);
+
+            await _botClient.SendMessage(
+                chatId,
+                "⚙️ <b>Давай сразу настроим твой радар!</b>\n\nВыбери город и профессию, чтобы я присылал <b>только</b> подходящие варианты:",
+                parseMode: ParseMode.Html,
+                replyMarkup: MenuBuilder.BuildSettingsHub(user));
+
             return;
         }
 
         switch (text)
         {
             case "🔍 Найти работу":
+                _logger.LogInformation($"[ACTION] User {chatId} requested job search.");
                 await SendJobsBatch(chatId, 0);
                 break;
 
             case "📂 Каталог":
+                _logger.LogInformation($"[ACTION] User {chatId} opened catalog.");
                 var stats = await _db.GetGroupedStatisticsAsync();
                 if (!stats.Any())
                 {
@@ -403,6 +470,10 @@ public class UpdateHandler
                 }
 
                 await _botClient.SendMessage(chatId, "<b>🗂 Живой каталог: Выберите раздел</b>", parseMode: ParseMode.Html, replyMarkup: MenuBuilder.BuildStatsCategories(stats));
+                break;
+
+            case "💾 Мои избранные":
+                await SendSavedVacancies(chatId, 0);
                 break;
 
             case "⚙️Фильтры":
@@ -422,6 +493,10 @@ public class UpdateHandler
 
             case "❌ Отменить":
                 await _botClient.SendMessage(chatId, "Действие отменено.", replyMarkup: GetMainMenu());
+                break;
+
+            default:
+                await _botClient.SendMessage(chatId, "Выберите действие в меню ниже 👇", replyMarkup: GetMainMenu());
                 break;
         }
     }
@@ -443,8 +518,9 @@ public class UpdateHandler
 
         if (offset == 0)
         {
-            await _botClient.SendMessage(chatId, $"🔍 Найдено вакансий: <b>{total}</b>", parseMode: ParseMode.Html);
-            await _botClient.AnswerCallbackQuery(queryId); // Убираем часики загрузки с кнопки
+            if (!await TrySendMessageAsync(chatId, $"🔍 Найдено вакансий: <b>{total}</b>", ParseMode.Html))
+                return;
+            await _botClient.AnswerCallbackQuery(queryId);
         }
 
         foreach (var v in vacancies)
@@ -465,21 +541,26 @@ public class UpdateHandler
             if (!string.IsNullOrWhiteSpace(waNumber)) rowLinks.Add(InlineKeyboardButton.WithUrl("💬 WhatsApp", $"https://wa.me/{waNumber}"));
             if (!string.IsNullOrWhiteSpace(v.PostUrl)) rowLinks.Add(InlineKeyboardButton.WithUrl("🔵 Facebook", v.PostUrl));
 
+            bool isSaved = await _db.IsVacancySavedAsync(chatId, v.Id);
+            string saveButtonText = isSaved ? "💾 Сохранено" : "⭐ Сохранить";
+
             var rowToggle = new List<InlineKeyboardButton>
             {
-                InlineKeyboardButton.WithCallbackData("🔽 Показать описание", $"exp_vac_{v.Id}")
+                InlineKeyboardButton.WithCallbackData("🔽 Показать описание", $"exp_vac_{v.Id}"),
+                InlineKeyboardButton.WithCallbackData(saveButtonText, $"save_vac_{v.Id}")
             };
 
             var keyboard = new List<InlineKeyboardButton[]>();
             if (rowLinks.Any()) keyboard.Add(rowLinks.ToArray());
             keyboard.Add(rowToggle.ToArray());
 
-            await _botClient.SendMessage(chatId, msg, parseMode: ParseMode.Html, replyMarkup: new InlineKeyboardMarkup(keyboard));
+            if (!await TrySendMessageAsync(chatId, msg, ParseMode.Html, new InlineKeyboardMarkup(keyboard)))
+                return;
         }
 
         if (offset + vacancies.Count < total)
         {
-            await _botClient.SendMessage(chatId, "👇 Листать дальше:", replyMarkup: new InlineKeyboardMarkup(new[] { InlineKeyboardButton.WithCallbackData("➕ Показать еще 5", $"showprof_{profId}_{offset + pageSize}") }));
+            await TrySendMessageAsync(chatId, "👇 Листать дальше:", replyMarkup: new InlineKeyboardMarkup(new[] { InlineKeyboardButton.WithCallbackData("➕ Показать еще 5", $"showprof_{profId}_{offset + pageSize}") }));
         }
         else if (offset > 0)
         {
@@ -515,9 +596,11 @@ public class UpdateHandler
                              $"📞 {displayPhone}";
 
         // Если нажали "Развернуть" — приклеиваем полное описание
-        if (isExpanded && !string.IsNullOrWhiteSpace(v.CleanText))
+        if (isExpanded)
         {
-            messageText += $"\n\n{v.CleanText.Replace("<", "&lt;").Replace(">", "&gt;")}";
+            _logger.LogInformation($"[ACTION] User {chatId} expanded vacancy {vacancyId}");
+            if (!string.IsNullOrWhiteSpace(v.CleanText))
+                messageText += $"\n\n{v.CleanText.Replace("<", "&lt;").Replace(">", "&gt;")}";
         }
 
         // Строим клавиатуру заново
@@ -527,19 +610,28 @@ public class UpdateHandler
         if (!string.IsNullOrWhiteSpace(v.PostUrl))
             rowLinks.Add(InlineKeyboardButton.WithUrl("🔵 Facebook", v.PostUrl));
 
+        bool isSaved = await _db.IsVacancySavedAsync(chatId, v.Id);
+        string saveButtonText = isSaved ? "💾 Сохранено" : "⭐ Сохранить";
+
         var rowToggle = new List<InlineKeyboardButton>();
         if (isExpanded)
             rowToggle.Add(InlineKeyboardButton.WithCallbackData("🔼 Скрыть описание", $"col_vac_{v.Id}"));
         else
             rowToggle.Add(InlineKeyboardButton.WithCallbackData("🔽 Показать описание", $"exp_vac_{v.Id}"));
+        rowToggle.Add(InlineKeyboardButton.WithCallbackData(saveButtonText, $"save_vac_{v.Id}"));
 
         var keyboard = new List<InlineKeyboardButton[]>();
         if (rowLinks.Any()) keyboard.Add(rowLinks.ToArray());
-        keyboard.Add(rowToggle.ToArray()); // Кнопка разворота всегда снизу
+        keyboard.Add(rowToggle.ToArray());
 
         try
         {
             await _botClient.EditMessageText(chatId, messageId, messageText, ParseMode.Html, replyMarkup: new InlineKeyboardMarkup(keyboard));
+        }
+        catch (ApiRequestException apiEx) when (apiEx.ErrorCode == 403)
+        {
+            _logger.LogWarning($"Юзер {chatId} заблокировал бота. Отключаем уведомления.");
+            await _db.HandleUserBlockingAsync(chatId);
         }
         catch (Exception ex)
         {
@@ -547,6 +639,97 @@ public class UpdateHandler
         }
 
         await _botClient.AnswerCallbackQuery(queryId);
+    }
+
+    private async Task HandleSaveVacancy(long chatId, int vacancyId, string queryId)
+    {
+        try
+        {
+            bool isSaved = await _db.IsVacancySavedAsync(chatId, vacancyId);
+
+            if (isSaved)
+            {
+                await _db.RemoveSavedVacancyAsync(chatId, vacancyId);
+                await _botClient.AnswerCallbackQuery(queryId, "❌ Удалено из избранного");
+            }
+            else
+            {
+                await _db.SaveVacancyAsync(chatId, vacancyId);
+                await _botClient.AnswerCallbackQuery(queryId, "⭐ Добавлено в избранное");
+            }
+
+            _logger.LogInformation($"[ACTION] User {chatId} toggled save for vacancy {vacancyId}. New state: {!isSaved}");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, $"Ошибка при сохранении вакансии {vacancyId}");
+            await _botClient.AnswerCallbackQuery(queryId, "❌ Ошибка при сохранении", showAlert: true);
+        }
+    }
+
+    private async Task SendSavedVacancies(long chatId, int offset)
+    {
+        const int pageSize = 5;
+
+        try
+        {
+            int count = await _db.GetSavedVacanciesCountAsync(chatId);
+
+            if (count == 0)
+            {
+                await TrySendMessageAsync(chatId, "💾 У вас нет сохраненных вакансий.\n\nНажмите ⭐ на интересующей вас вакансии, чтобы добавить её в избранное!");
+                return;
+            }
+
+            if (offset == 0)
+            {
+                if (!await TrySendMessageAsync(chatId, $"💾 <b>Ваши избранные вакансии</b>\nВсего: {count}", ParseMode.Html))
+                    return;
+            }
+
+            var vacancies = await _db.GetSavedVacanciesAsync(chatId, pageSize, offset);
+
+            foreach (var v in vacancies)
+            {
+                string raw = v.PhoneNumber?.Trim().Replace(" ", "").Replace("-", "").Replace("+", "") ?? "";
+                string displayPhone = string.IsNullOrWhiteSpace(raw) ? "" : (raw.StartsWith("0") ? "+972" + raw.Substring(1) : "+" + raw);
+                string waNumber = raw.StartsWith("0") ? "972" + raw.Substring(1) : raw;
+
+                var msg = $"<b>📌 {v.Title ?? "Вакансия"}</b>\n" +
+                          $"💰 ЗП: {v.SalaryPerHour} {v.Currency ?? "ILS"}/час\n" +
+                          $"📍 Город: {v.CityName ?? "Не указан"}\n" +
+                          $"🕒 График: {v.Schedule ?? "-"}\n" +
+                          $"📅 Дата: {(v.CreatedAt.HasValue ? v.CreatedAt.Value.ToString("dd.MM.yyyy") : DateTime.Now.ToString("dd.MM.yyyy"))}\n" +
+                          $"📞 {displayPhone}";
+
+                var rowLinks = new List<InlineKeyboardButton>();
+                if (!string.IsNullOrWhiteSpace(waNumber)) rowLinks.Add(InlineKeyboardButton.WithUrl("💬 WhatsApp", $"https://wa.me/{waNumber}"));
+                if (!string.IsNullOrWhiteSpace(v.PostUrl)) rowLinks.Add(InlineKeyboardButton.WithUrl("🔵 Facebook", v.PostUrl));
+
+                var rowToggle = new List<InlineKeyboardButton>
+                {
+                    InlineKeyboardButton.WithCallbackData("🔽 Показать описание", $"exp_vac_{v.Id}"),
+                    InlineKeyboardButton.WithCallbackData("🗑️ Удалить", $"save_vac_{v.Id}")
+                };
+
+                var keyboard = new List<InlineKeyboardButton[]>();
+                if (rowLinks.Any()) keyboard.Add(rowLinks.ToArray());
+                keyboard.Add(rowToggle.ToArray());
+
+                if (!await TrySendMessageAsync(chatId, msg, ParseMode.Html, new InlineKeyboardMarkup(keyboard)))
+                    return;
+            }
+
+            if (count > offset + pageSize)
+            {
+                await TrySendMessageAsync(chatId, "👇 Показать еще:", replyMarkup: new InlineKeyboardMarkup(InlineKeyboardButton.WithCallbackData("➕ Еще 5", $"saved_more_{offset + pageSize}")));
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Ошибка при получении сохраненных вакансий");
+            await TrySendMessageAsync(chatId, "❌ Ошибка при получении сохраненных вакансий");
+        }
     }
 
 }

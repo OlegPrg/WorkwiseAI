@@ -67,8 +67,9 @@ public class BotDb
             {
 
 
-                // ПРОВЕРКА НА ТРАФИК (префикс tg)
-                if (inviterRefCode.StartsWith("tg", StringComparison.OrdinalIgnoreCase))
+                // ПРОВЕРКА НА ТРАФИК (префиксы tg — реклама, lp — landing page)
+                if (inviterRefCode.StartsWith("tg", StringComparison.OrdinalIgnoreCase)
+                    || inviterRefCode.StartsWith("lp", StringComparison.OrdinalIgnoreCase))
                 {
                     trafficSource = inviterRefCode;
                     inviterRefCode = null; // Это не реф-код, обнуляем для InvitedByRefCode
@@ -270,6 +271,9 @@ public class BotDb
         int depth = daysNullable ?? 7;
 
         var cityIds = await GetUserCityIdsAsync(chatId);
+        var cityNames = await conn.QueryAsync<string>(
+            "SELECT c.\"NameRu\" FROM \"UserSearchCities\" usc JOIN \"DictCities\" c ON usc.\"CityId\" = c.\"Id\" WHERE usc.\"ChatId\" = @ChatId",
+            new { ChatId = chatId });
         var profIds = await GetUserProfessionIdsAsync(chatId);
 
         // 2. Сбрасываем время на 00:00 и жестко указываем UTC для Npgsql
@@ -286,7 +290,7 @@ public class BotDb
         // ЛОГИКА ""ВЕСЬ ИЗРАИЛЬ"" (ID = 1)
         if (cityIds.Any() && !cityIds.Contains(1))
         {
-            sql += " AND v.\"CityId\" = ANY(@CityIds)";
+            sql += " AND (EXISTS (SELECT 1 FROM unnest(@CityNames) AS u_city WHERE v.\"City\" ILIKE '%' || u_city || '%') OR v.\"City\" ILIKE '%01-Другие города%')";
         }
 
         // Фильтр по профессиям
@@ -299,7 +303,7 @@ public class BotDb
 
         var jobs = await conn.QueryAsync<Vacancy>(sql, new
         {
-            CityIds = cityIds.ToArray(),
+            CityNames = cityNames.ToArray(),
             ProfIds = profIds.ToArray(),
             Limit = limit,
             Offset = offset,
@@ -362,6 +366,9 @@ public class BotDb
         var dateCutoff = DateTime.SpecifyKind(DateTime.UtcNow.Date.AddDays(-days), DateTimeKind.Utc);
 
         var cityIds = await GetUserCityIdsAsync(chatId);
+        var cityNames = await conn.QueryAsync<string>(
+            "SELECT c.\"NameRu\" FROM \"UserSearchCities\" usc JOIN \"DictCities\" c ON usc.\"CityId\" = c.\"Id\" WHERE usc.\"ChatId\" = @ChatId",
+            new { ChatId = chatId });
         var profIds = await GetUserProfessionIdsAsync(chatId);
 
         var sqlFiltered = @"
@@ -372,7 +379,7 @@ public class BotDb
 
         if (cityIds.Any() && !cityIds.Contains(1))
         {
-            sqlFiltered += " AND \"CityId\" = ANY(@CityIds)";
+            sqlFiltered += " AND (EXISTS (SELECT 1 FROM unnest(@CityNames) AS u_city WHERE \"City\" ILIKE '%' || u_city || '%') OR \"City\" ILIKE '%01-Другие города%')";
         }
 
         if (profIds.Any())
@@ -389,7 +396,7 @@ public class BotDb
         int filtered = await conn.ExecuteScalarAsync<int>(sqlFiltered, new
         {
             DateCutoff = dateCutoff,
-            CityIds = cityIds.ToArray(),
+            CityNames = cityNames.ToArray(),
             ProfIds = profIds.ToArray()
         });
 
@@ -491,7 +498,7 @@ public class BotDb
 
     // 1. Ищем ChatId юзеров, которым подходит конкретная вакансия
 
-    public async Task<List<long>> GetMatchingUsersForVacancyAsync(int cityId, int profId)
+    public async Task<List<long>> GetMatchingUsersForVacancyAsync(string vacancyCityStr, int profId)
     {
         using var conn = new NpgsqlConnection(_connectionString);
         await conn.OpenAsync();
@@ -507,11 +514,15 @@ public class BotDb
               OR (SELECT COUNT(*) FROM ""UserVacancyNotifications"" uvn WHERE uvn.""ChatId"" = u.""ChatId"") < 5
           )
           
-          -- Фильтр по городу
+          -- Фильтр по городу (через LIKE по названию)
           AND (
-              @CityId = 1 
-              OR NOT EXISTS (SELECT 1 FROM ""UserSearchCities"" usc WHERE usc.""ChatId"" = u.""ChatId"") 
-              OR EXISTS (SELECT 1 FROM ""UserSearchCities"" usc WHERE usc.""ChatId"" = u.""ChatId"" AND usc.""CityId"" IN (@CityId, 1))
+              NOT EXISTS (SELECT 1 FROM ""UserSearchCities"" usc WHERE usc.""ChatId"" = u.""ChatId"") 
+              OR EXISTS (
+                  SELECT 1 FROM ""UserSearchCities"" usc 
+                  JOIN ""DictCities"" dc ON usc.""CityId"" = dc.""Id""
+                  WHERE usc.""ChatId"" = u.""ChatId"" 
+                  AND (dc.""Id"" = 1 OR @VacancyCityStr ILIKE '%' || dc.""NameRu"" || '%' OR @VacancyCityStr ILIKE '%01-Другие города%')
+              )
           )
           
           -- Фильтр по профессии (учитываем, что колонка называется UserId)
@@ -520,7 +531,7 @@ public class BotDb
               OR EXISTS (SELECT 1 FROM ""UserSearchProfessions"" usp WHERE usp.""UserId"" = u.""ChatId"" AND usp.""ProfessionId"" = @ProfId)
           )";
 
-        return (await conn.QueryAsync<long>(sql, new { CityId = cityId, ProfId = profId })).ToList();
+        return (await conn.QueryAsync<long>(sql, new { VacancyCityStr = vacancyCityStr, ProfId = profId })).ToList();
     }
 
 
@@ -558,7 +569,7 @@ public class BotDb
         public int NewVacancies { get; set; }
     }
 
-    public async Task<(int TotalUsers, int TotalVacancies, List<DailyStatDto> DailyStats)> GetAdminStatsAsync()
+    public async Task<(int TotalUsers, int TotalVacancies, int ActiveFbAccounts, List<DailyStatDto> DailyStats)> GetAdminStatsAsync()
     {
         try
         {
@@ -567,8 +578,9 @@ public class BotDb
 
             int totalUsers = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM \"TelegramUsers\"");
 
-            // Добавили public и фильтр по AiStatus
             int totalVacancies = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM public.\"Vacancies\" WHERE \"AiStatus\" = 1");
+
+            int activeFbAccounts = await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM \"FbAccounts\" WHERE \"Status\" = 1");
 
             var sql = @"
                 WITH Dates AS (
@@ -598,7 +610,7 @@ public class BotDb
 
             var dailyStats = (await conn.QueryAsync<DailyStatDto>(sql)).ToList();
 
-            return (totalUsers, totalVacancies, dailyStats);
+            return (totalUsers, totalVacancies, activeFbAccounts, dailyStats);
         }
         catch (PostgresException pgEx)
         {
@@ -677,5 +689,111 @@ public async Task<string?> GetBroadcastMessageAsync(int messageId)
         return (items.ToList(), total);
     }
 
+    public async Task SaveVacancyAsync(long chatId, int vacancyId)
+    {
+        try
+        {
+            using var conn = new NpgsqlConnection(_connectionString);
+            await conn.OpenAsync();
 
+            var exists = await conn.ExecuteScalarAsync<bool>(
+                "SELECT EXISTS(SELECT 1 FROM \"SavedVacancies\" WHERE \"ChatId\" = @ChatId AND \"VacancyId\" = @VacancyId)",
+                new { ChatId = chatId, VacancyId = vacancyId });
+
+            if (!exists)
+            {
+                await conn.ExecuteAsync(
+                    "INSERT INTO \"SavedVacancies\" (\"ChatId\", \"VacancyId\", \"SavedAt\") VALUES (@ChatId, @VacancyId, CURRENT_TIMESTAMP)",
+                    new { ChatId = chatId, VacancyId = vacancyId });
+
+                _logger.LogInformation($"⭐ Вакансия {vacancyId} сохранена пользователем {chatId}");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, $"Ошибка при сохранении вакансии {vacancyId} для {chatId}");
+            throw;
+        }
+    }
+
+    public async Task RemoveSavedVacancyAsync(long chatId, int vacancyId)
+    {
+        try
+        {
+            using var conn = new NpgsqlConnection(_connectionString);
+            await conn.ExecuteAsync(
+                "DELETE FROM \"SavedVacancies\" WHERE \"ChatId\" = @ChatId AND \"VacancyId\" = @VacancyId",
+                new { ChatId = chatId, VacancyId = vacancyId });
+
+            _logger.LogInformation($"🗑️ Вакансия {vacancyId} удалена из избранного пользователя {chatId}");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, $"Ошибка при удалении избранной вакансии {vacancyId} для {chatId}");
+            throw;
+        }
+    }
+
+    public async Task<bool> IsVacancySavedAsync(long chatId, int vacancyId)
+    {
+        using var conn = new NpgsqlConnection(_connectionString);
+        return await conn.ExecuteScalarAsync<bool>(
+            "SELECT EXISTS(SELECT 1 FROM \"SavedVacancies\" WHERE \"ChatId\" = @ChatId AND \"VacancyId\" = @VacancyId)",
+            new { ChatId = chatId, VacancyId = vacancyId });
+    }
+
+    public async Task<List<Vacancy>> GetSavedVacanciesAsync(long chatId, int limit = 20, int offset = 0)
+    {
+        try
+        {
+            using var conn = new NpgsqlConnection(_connectionString);
+
+            var sql = @"
+                SELECT v.*, c.""NameRu"" as ""CityName""
+                FROM ""Vacancies"" v
+                INNER JOIN ""SavedVacancies"" s ON v.""Id"" = s.""VacancyId""
+                LEFT JOIN ""DictCities"" c ON v.""CityId"" = c.""Id""
+                WHERE s.""ChatId"" = @ChatId
+                ORDER BY s.""SavedAt"" DESC
+                LIMIT @Limit OFFSET @Offset";
+
+            return (await conn.QueryAsync<Vacancy>(sql, new { ChatId = chatId, Limit = limit, Offset = offset })).ToList();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, $"Ошибка при получении сохраненных вакансий для {chatId}");
+            throw;
+        }
+    }
+
+    public async Task<int> GetSavedVacanciesCountAsync(long chatId)
+    {
+        using var conn = new NpgsqlConnection(_connectionString);
+        return await conn.ExecuteScalarAsync<int>(
+            "SELECT COUNT(*) FROM \"SavedVacancies\" WHERE \"ChatId\" = @ChatId",
+            new { ChatId = chatId });
+    }
+
+    public async Task HandleUserBlockingAsync(long chatId)
+    {
+        try
+        {
+            using var conn = new NpgsqlConnection(_connectionString);
+            await conn.OpenAsync();
+
+            var sql = @"
+                UPDATE ""TelegramUsers"" 
+                SET ""IsAlertsEnabled"" = false, 
+                    ""HasPremiumAlerts"" = false,
+                    ""LastActiveAt"" = CURRENT_TIMESTAMP
+                WHERE ""ChatId"" = @ChatId";
+
+            await conn.ExecuteAsync(sql, new { ChatId = chatId });
+            _logger.LogInformation($"[DB] Пользователь {chatId} деактивирован из-за блокировки бота.");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, $"[DB ERROR] Ошибка при деактивации пользователя {chatId} после блокировки.");
+        }
+    }
 }

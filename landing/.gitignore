@@ -1,0 +1,28 @@
+# OS files
+.DS_Store
+Thumbs.db
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# FTP credentials (if used)
+.ftpconfig
+.ftpignore
+
+# Node (if needed later)
+node_modules/
+package-lock.json
+
+# Temp files
+*.tmp
+*.bak
+
+# Analytics/secrets (never commit!)
+.env
+.env.local
+*.key

@@ -51,8 +51,6 @@ app.MapPost("/bot", async ([FromBody] Update update, [FromServices] UpdateHandle
 // Автоматическая установка Webhook с циклом повторений
 app.Lifetime.ApplicationStarted.Register(async () =>
 {
-    // Сюда можно вытащить URL из конфига, если он там есть
-    var webhookUrl = "https://olegit.tech/bot";
     bool success = false;
     int retryCount = 0;
 

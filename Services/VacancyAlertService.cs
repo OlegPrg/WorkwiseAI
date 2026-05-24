@@ -1,6 +1,7 @@
 ﻿using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Telegram.Bot;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types.Enums;
 using Telegram.Bot.Types.ReplyMarkups;
 using WorkWiseAI.Data;
@@ -35,12 +36,11 @@ public class VacancyAlertService : BackgroundService
                 {
                     foreach (var item in pendingItems)
                     {
-                        var targetUserIds = await _db.GetMatchingUsersForVacancyAsync(item.CityId, item.ProfessionId);
-
-                        if (targetUserIds.Any())
+                        var v = await _db.GetVacancyByIdAsync(item.VacancyId);
+                        if (v != null)
                         {
-                            var v = await _db.GetVacancyByIdAsync(item.VacancyId);
-                            if (v != null)
+                            var targetUserIds = await _db.GetMatchingUsersForVacancyAsync(v.City ?? "", item.ProfessionId);
+                            if (targetUserIds.Any())
                             {
                                 await DistributeToUsersAsync(v, targetUserIds, stoppingToken);
                             }
@@ -134,10 +134,23 @@ public class VacancyAlertService : BackgroundService
                                       $"<code>{link}</code>\n\n" +
                                       "Как только друг запустит бота, ваш <b>Premium</b> активируется навсегда! 🎁";
 
-                    await _botClient.SendMessage(chatId, limitMsg, ParseMode.Html, cancellationToken: stoppingToken);
+                    try
+                    {
+                        await _botClient.SendMessage(chatId, limitMsg, ParseMode.Html, cancellationToken: stoppingToken);
+                    }
+                    catch (ApiRequestException limitEx) when (limitEx.ErrorCode == 403)
+                    {
+                        _logger.LogWarning($"[РАССЫЛКА] Юзер {chatId} заблокировал бота. Отключаем уведомления.");
+                        await _db.HandleUserBlockingAsync(chatId);
+                    }
                 }
 
                 await Task.Delay(100, stoppingToken);
+            }
+            catch (ApiRequestException apiEx) when (apiEx.ErrorCode == 403)
+            {
+                _logger.LogWarning($"[РАССЫЛКА] Юзер {chatId} заблокировал бота. Отключаем уведомления.");
+                await _db.HandleUserBlockingAsync(chatId);
             }
             catch (Exception ex)
             {

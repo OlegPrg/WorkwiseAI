@@ -46,15 +46,16 @@ public class AdminStatsService : BackgroundService
 
                 if (adminChatId != 0)
                 {
-                    var stats = await _db.GetAdminStatsAsync();
+                    var (totalUsers, totalVacancies, activeFbAccounts, dailyStats) = await _db.GetAdminStatsAsync();
 
                     var sb = new StringBuilder();
                     sb.AppendLine("📊 <b>Ежечасная статистика WorkWiseAI</b>\n");
-                    sb.AppendLine($"👥 Всего пользователей: <b>{stats.TotalUsers}</b>");
-                    sb.AppendLine($"💼 Всего вакансий: <b>{stats.TotalVacancies}</b>\n");
-                    sb.AppendLine("📅 <b>Динамика за 7 дней:</b>");
+                    sb.AppendLine($"👥 Пользователей: <b>{totalUsers}</b>");
+                    sb.AppendLine($"💼 Вакансий (AI): <b>{totalVacancies}</b>");
+                    sb.AppendLine($"🔑 Активных FB-аккаунтов: <b>{activeFbAccounts}</b>\n");
+                    sb.AppendLine("📅 <b>Динамика (7 дней):</b>");
 
-                    foreach (var day in stats.DailyStats)
+                    foreach (var day in dailyStats)
                     {
                         string dayLabel = day.DateVal.Date == DateTime.UtcNow.Date ? "Сегодня" : day.DateVal.ToString("dd.MM");
                         sb.AppendLine($"🔹 {dayLabel}: +{day.NewUsers} юзеров | +{day.NewVacancies} вакансий");
